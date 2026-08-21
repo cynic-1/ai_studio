@@ -1,0 +1,12 @@
+[Unit]
+Description=H3 Studio 3.0 compatibility aggregate
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl --user start h3-studio.target
+ExecStop=/usr/bin/systemctl --user stop h3-studio.target h3-studio-v3-api.service h3-studio-v3-worker.service
+RemainAfterExit=yes
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,15 @@
+[Unit]
+Description=H3 Studio 3.0 durable AI task worker
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=@@PROJECT_DIR@@
+ExecStart=@@PROJECT_DIR@@/.venv-v3/bin/python -m backend.worker
+Environment=COMFY_HOST=127.0.0.1
+Environment=COMFY_PORT=8188
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

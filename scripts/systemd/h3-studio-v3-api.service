@@ -1,0 +1,20 @@
+[Unit]
+Description=H3 Studio 3.0 API and creator workspace
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=@@PROJECT_DIR@@
+ExecStart=@@PROJECT_DIR@@/.venv-v3/bin/python -m uvicorn backend.app:app --host @@API_HOST@@ --port 8190
+Environment=H3_FRONT_PORT=8190
+Environment=H3_FRONT_HOST=@@API_HOST@@
+Environment=H3_ACCESS_HOST=@@ACCESS_HOST@@
+Environment=COMFY_HOST=127.0.0.1
+Environment=COMFY_PORT=8188
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target

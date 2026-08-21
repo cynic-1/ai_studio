@@ -1,0 +1,18 @@
+[Unit]
+Description=H3 Studio 2.x legacy interface (manual rollback only)
+After=network.target
+Conflicts=h3-studio.target h3-studio-v3-api.service
+
+[Service]
+Type=simple
+WorkingDirectory=@@PROJECT_DIR@@
+ExecStart=/usr/bin/python3 @@PROJECT_DIR@@/server.py
+Environment=H3_FRONT_PORT=8190
+Environment=H3_FRONT_HOST=@@API_HOST@@
+Environment=COMFY_HOST=127.0.0.1
+Environment=COMFY_PORT=8188
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

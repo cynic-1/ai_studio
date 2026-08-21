@@ -1,0 +1,402 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MiniMax H3 Studio</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <div class="brand">
+    <div class="logo">H3</div>
+    <div>
+      <h1>MiniMax H3 Studio</h1>
+      <p class="sub">本地 ComfyUI · 官方 Skill 提示词优化</p>
+    </div>
+  </div>
+  <div class="status-pills">
+    <span id="pill-comfy" class="pill">ComfyUI …</span>
+    <span id="pill-llm" class="pill">LLM …</span>
+  </div>
+  <div class="user-box">
+    <span id="user-label">未登录</span>
+    <button id="login-btn" class="ghost-btn">登录</button>
+    <button id="logout-btn" class="ghost-btn hidden">退出</button>
+    <button id="admin-btn" class="ghost-btn hidden">⚙ 系统配置</button>
+  </div>
+</header>
+
+<nav class="tabs">
+  <button class="tab active" data-tab="t2v">🎬 文生视频</button>
+  <button class="tab" data-tab="r2v">🧩 参考生视频（图 / 视频）</button>
+  <button class="tab" data-tab="drama">🎭 漫剧工坊</button>
+</nav>
+
+<main>
+  <!-- ================= 文生视频 ================= -->
+  <section id="tab-t2v" class="tabpane active">
+    <div class="card">
+      <label class="lbl">创意描述 <span class="hint">（中文即可，点击“优化提示词”自动转为官方格式）</span></label>
+      <textarea id="t2v-raw" rows="5" placeholder="例如：暴雨中的便利店，一个穿黄色雨衣的女孩推门进来，对店员说“来一杯热可可”，镜头慢慢推近她的脸，背景有爵士乐"></textarea>
+
+      <div class="keyframe-row">
+        <button id="t2v-kf-toggle" class="ghost-btn">＋ 可选：首帧 / 尾帧图（图生视频 / 首尾帧）</button>
+        <div id="t2v-kf-panel" class="kf-panel hidden">
+          <div class="kf-slot">
+            <div class="kf-title">首帧图 <span class="hint">(&lt;Picture 1&gt;，视频第一帧)</span></div>
+            <div class="kf-drop" id="t2v-first-drop">点击或拖拽上传</div>
+            <input type="file" id="t2v-first-file" accept="image/*" hidden>
+          </div>
+          <div class="kf-slot">
+            <div class="kf-title">尾帧图 <span class="hint">(视频最后一帧)</span></div>
+            <div class="kf-drop" id="t2v-last-drop">点击或拖拽上传</div>
+            <input type="file" id="t2v-last-file" accept="image/*" hidden>
+          </div>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <button id="t2v-enhance" class="accent-btn">✨ 优化提示词（官方 Skill）</button>
+        <span id="t2v-enhance-info" class="hint"></span>
+      </div>
+
+      <div class="random-panel">
+        <b>🎲 随机抽卡</b><span class="hint">自动写完整 H3 提示词并批量入队</span>
+        <select id="random-market"></select>
+        <select id="random-count">
+          <option value="1">1 条</option><option value="4" selected>4 条</option>
+          <option value="8">8 条</option><option value="16">16 条</option><option value="30">30 条</option>
+        </select>
+        <button id="random-start" class="ghost-btn">批量随机生成</button>
+        <span id="random-info" class="hint"></span>
+      </div>
+
+      <div id="t2v-enhanced-wrap" class="hidden">
+        <label class="lbl">优化后的专业提示词 <span class="hint">（可继续编辑）</span></label>
+        <textarea id="t2v-enhanced" rows="10" class="mono"></textarea>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= 参考生视频 ================= -->
+  <section id="tab-r2v" class="tabpane">
+    <div class="card">
+      <label class="lbl">参考图片 <span class="hint">（最多 9 张 · 人物/场景/风格 · 上传后在提示词中引用，保证角色一致）</span></label>
+      <div id="r2v-images" class="ref-grid"></div>
+      <button id="r2v-add-image" class="ghost-btn">＋ 添加参考图</button>
+      <input type="file" id="r2v-image-file" accept="image/*" hidden multiple>
+
+      <label class="lbl" style="margin-top:18px">参考视频 <span class="hint">（最多 3 段 · 提供动作/运镜/剧情延续参考）</span></label>
+      <div id="r2v-videos" class="ref-grid"></div>
+      <button id="r2v-add-video" class="ghost-btn">＋ 添加参考视频</button>
+      <input type="file" id="r2v-video-file" accept="video/*" hidden multiple>
+
+      <div class="toolbar" style="margin-top:18px">
+        <label class="lbl-inline">参考图尺寸</label>
+        <select id="r2v-ref-size">
+          <option value="match" selected>match（匹配生成分辨率，快）</option>
+          <option value="max">max（2048 短边，身份保真更强，慢）</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="card">
+      <label class="lbl">创意描述 <span class="hint">（点击下方引用标签可插入提示词；人物请写明“&lt;Picture 1&gt; 中的女孩”等）</span></label>
+      <div id="r2v-chips" class="chips"></div>
+      <textarea id="r2v-raw" rows="6" placeholder="例如：<Picture 1> 中的女孩走进 <Picture 2> 的咖啡馆，对 <Picture 3> 中的店员说“老样子”，镜头跟随她落座"></textarea>
+
+      <div class="toolbar">
+        <button id="r2v-enhance" class="accent-btn">✨ 优化提示词（官方 Skill）</button>
+        <span id="r2v-enhance-info" class="hint"></span>
+      </div>
+
+      <div id="r2v-enhanced-wrap" class="hidden">
+        <label class="lbl">优化后的专业提示词（Ref2VA 六段式） <span class="hint">（可继续编辑）</span></label>
+        <textarea id="r2v-enhanced" rows="14" class="mono"></textarea>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= 漫剧工坊 ================= -->
+  <section id="tab-drama" class="tabpane">
+    <div class="drama-shell">
+      <aside class="drama-nav">
+        <div class="drama-nav-head">
+          <span class="drama-nav-label">漫剧项目</span>
+          <select id="d-project"><option value="">＋ 新建项目…</option></select>
+          <div class="toolbar" style="margin-top:8px">
+            <button id="d-fork" class="ghost-btn" disabled title="复制当前项目为新的工作副本">Fork</button>
+            <button id="d-delete" class="ghost-btn" disabled title="删除当前项目及其文件">删除</button>
+          </div>
+        </div>
+        <ol id="d-steps" class="wizard-steps">
+          <li data-step="1" class="active">
+            <span class="step-ico">📝</span><span class="step-txt">剧本</span>
+            <span class="step-state"></span>
+          </li>
+          <li data-step="2">
+            <span class="step-ico">🎨</span><span class="step-txt">资产</span>
+            <span class="step-state"></span>
+          </li>
+          <li data-step="3">
+            <span class="step-ico">🎬</span><span class="step-txt">分镜</span>
+            <span class="step-state"></span>
+          </li>
+          <li data-step="4">
+            <span class="step-ico">⚙️</span><span class="step-txt">生成</span>
+            <span class="step-state"></span>
+          </li>
+          <li data-step="5">
+            <span class="step-ico">🧬</span><span class="step-txt">合成</span>
+            <span class="step-state"></span>
+          </li>
+        </ol>
+      </aside>
+
+      <div class="drama-main">
+        <div class="card d-stage" id="d-stage-1">
+          <h2 class="stage-title">第一步 · 剧本</h2>
+          <p class="stage-sub">粘贴小说原文，自动拆出人物、场景与台词</p>
+          <label class="lbl">项目标题</label>
+          <input id="d-title" placeholder="例如：暴雨便利店">
+          <div class="form-row">
+            <div>
+              <label class="lbl-inline">风格</label>
+              <select id="d-style">
+                <option value="2d_comic" selected>2D 漫剧</option>
+                <option value="live_action">真人电影</option>
+                <option value="custom">自定义</option>
+              </select>
+            </div>
+            <div>
+              <label class="lbl-inline">对白语速</label>
+              <input id="d-speech-cps" type="number" min="2" max="5" step="0.1" value="3.2"
+                title="每秒中文等效字符数；越小越保守、自动分出的镜头越多">
+            </div>
+            <span class="hint">字/秒（越小越保守）</span>
+          </div>
+          <textarea id="d-style-custom" rows="2" class="hidden"
+            placeholder="自定义风格描述（会作为全剧统一的视觉风格头）"></textarea>
+          <label class="lbl">小说原文</label>
+          <textarea id="d-novel" rows="8" placeholder="粘贴小说 / 故事原文，自动拆出人物、场景与台词…"></textarea>
+          <div class="stage-actions">
+            <button id="d-bible-btn" class="accent-btn">📜 生成剧本</button>
+            <span id="d-bible-info" class="hint"></span>
+          </div>
+          <div id="d-bible-preview" class="hidden"></div>
+        </div>
+
+        <div class="card d-stage hidden" id="d-stage-2">
+          <h2 class="stage-title">第二步 · 资产</h2>
+          <p class="stage-sub">先锁卡司与世界资产，再生成镜头</p>
+          <div class="stage-actions">
+            <button id="d-ai-all" class="accent-btn">⚡ 一键生成全部资产</button>
+            <label class="check-inline"><input type="checkbox" id="d-ai-force"> 重新生成已有</label>
+            <span id="d-ai-all-info" class="hint"></span>
+          </div>
+          <div class="asset-options">
+            <label class="lbl-inline">自动生成候选数
+              <select id="d-boot-variants">
+                <option value="1">1 个</option>
+                <option value="2">2 个</option>
+                <option value="3" selected>3 个（推荐）</option>
+                <option value="4">4 个</option>
+              </select>
+            </label>
+          </div>
+          <div class="asset-group">
+            <h3 class="asset-head">人物</h3>
+            <div id="d-chars" class="ref-grid"></div>
+          </div>
+          <div class="asset-group">
+            <h3 class="asset-head">场景</h3>
+            <div id="d-locs" class="ref-grid"></div>
+          </div>
+          <div class="asset-group">
+            <h3 class="asset-head">世界资产（道具）</h3>
+            <div id="d-props" class="ref-grid"></div>
+          </div>
+          <div class="stage-actions"><button id="d-to-3" class="accent-btn">下一步：分镜 →</button></div>
+        </div>
+
+        <div class="card d-stage hidden" id="d-stage-3">
+          <h2 class="stage-title">第三步 · 分镜</h2>
+          <p class="stage-sub">检查镜头、视频预览与提示词；可单镜修改后重跑</p>
+          <div class="stage-actions">
+            <button id="d-plan-btn" class="accent-btn">🎬 生成分镜</button>
+            <span id="d-plan-info" class="hint"></span>
+          </div>
+          <div id="d-plan-summary" class="timing-summary hidden"></div>
+          <div id="d-shots"></div>
+          <div class="stage-actions"><button id="d-to-4" class="accent-btn">下一步：生成 →</button></div>
+        </div>
+
+        <div class="card d-stage hidden" id="d-stage-4">
+          <h2 class="stage-title">第四步 · 生成</h2>
+          <p class="stage-sub">逐镜头生成，可单独重跑任意一镜</p>
+          <div class="stage-actions">
+            <button id="d-run-btn" class="gen-btn">🎥 开始逐镜头生成</button>
+            <button id="d-run-force" class="ghost-btn">🔄 全部重新生成</button>
+            <button id="d-stop-btn" class="ghost-btn">⏸ 暂停</button>
+            <span id="d-run-info" class="hint"></span>
+          </div>
+          <div class="progress-track"><div id="d-overall" class="progress-fill"></div></div>
+          <div id="d-rail"></div>
+        </div>
+
+        <div class="card d-stage hidden" id="d-stage-5">
+          <h2 class="stage-title">第五步 · 合成</h2>
+          <p class="stage-sub">把全部镜头合成为成片</p>
+          <div class="stage-actions">
+            <label class="check-inline"><input type="checkbox" id="d-sub" checked> 字幕</label>
+            <label class="check-inline"><input type="checkbox" id="d-burn" checked> 烧录进画面</label>
+            <button id="d-compose-btn" class="accent-btn">🧬 合成成片</button>
+            <span id="d-compose-info" class="hint"></span>
+          </div>
+          <div id="d-final-wrap" class="hidden">
+            <video id="d-final" controls playsinline></video>
+            <div class="toolbar">
+              <a id="d-final-dl" class="ghost-btn" download>⬇ 下载成片</a>
+              <a id="d-srt-dl" class="ghost-btn hidden" download>⬇ 下载 SRT</a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <input type="file" id="d-file" accept="image/*" hidden>
+    <div id="d-modal" class="modal hidden"><div class="modal-box">
+      <div class="modal-head"><b>🎞 选择人设帧</b><button id="d-modal-close" class="ghost-btn">✕</button></div>
+      <div id="d-modal-grid" class="frame-grid"></div>
+      <div class="toolbar"><button id="d-modal-pick" class="accent-btn" disabled>✔ 用这帧做人设</button></div>
+    </div></div>
+  </section>
+
+  <!-- ================= 生成参数 ================= -->
+  <section class="card params-card">
+    <div class="param-grid">
+      <div>
+        <label class="lbl-inline">时长 <b id="dur-val">5</b>s</label>
+        <input type="range" id="param-duration" min="4" max="15" step="1" value="5">
+      </div>
+      <div>
+        <label class="lbl-inline">分辨率</label>
+        <select id="param-resolution">
+          <option value="864x480" selected>快速 横屏 16:9 · 864×480（同官方工作流）</option>
+          <option value="1152x640">均衡 横屏 16:9 · 1152×640</option>
+          <option value="1344x768">高质量 横屏 16:9 · 1344×768（约慢 3-4 倍）</option>
+          <option value="768x1344">竖屏 9:16 · 768×1344</option>
+          <option value="960x960">方形 1:1 · 960×960</option>
+        </select>
+      </div>
+      <div>
+        <label class="lbl-inline">采样步数</label>
+        <select id="param-steps">
+          <option value="15">15（更快）</option>
+          <option value="20" selected>20（推荐）</option>
+          <option value="30">30（更精细）</option>
+        </select>
+      </div>
+      <div>
+        <label class="lbl-inline">种子</label>
+        <input type="text" id="param-seed" placeholder="留空 = 随机">
+      </div>
+      <div class="gen-cell">
+        <button id="btn-generate" class="gen-btn">🎥 开始生成</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= 任务状态 ================= -->
+  <section id="job-card" class="card hidden">
+    <div class="job-head">
+      <span id="job-status" class="pill">排队中</span>
+      <span id="job-meta" class="hint"></span>
+    </div>
+    <div class="progress-track"><div id="job-progress" class="progress-fill"></div></div>
+    <div id="job-video-wrap" class="hidden">
+      <video id="job-video" controls playsinline></video>
+      <div class="toolbar">
+        <a id="job-download" class="ghost-btn" download>⬇ 下载视频</a>
+      </div>
+    </div>
+    <div id="job-error" class="error hidden"></div>
+    <details id="job-prompt-wrap" class="prompt-details hidden">
+      <summary>完整提示词</summary>
+      <pre id="job-prompt"></pre>
+    </details>
+    <div id="extend-panel" class="extend-panel hidden">
+      <label class="lbl">从此成片继续创作</label>
+      <p class="hint">纯 T2V 快速模式：AI 继承原片提示词的世界观与风格，不上传、不引用原视频或尾帧。30 秒以上自动拆成多个 15 秒分镜并合成。</p>
+      <textarea id="extend-direction" rows="3" placeholder="可选偏好（留空即可）：例如“更梦幻”或“不要人物”。AI 会自动设计后续剧情与分镜。"></textarea>
+      <div class="toolbar">
+        <select id="extend-seconds">
+          <option value="15">扩充 15 秒（单个续写章节）</option>
+          <option value="30" selected>分镜长片 30 秒（2 个章节）</option>
+          <option value="45">分镜长片 45 秒（3 个章节）</option>
+          <option value="60">分镜长片 60 秒（4 个章节）</option>
+        </select>
+        <button id="extend-start" class="accent-btn">✨ AI 编剧并开始续写</button>
+        <span id="extend-info" class="hint"></span>
+      </div>
+      <div id="extend-result" class="hidden">
+        <video id="extend-video" controls playsinline></video>
+        <div class="toolbar"><a id="extend-download" class="ghost-btn" download>⬇ 下载扩充成片</a></div>
+      </div>
+      <details id="extend-storyboard" class="prompt-details hidden">
+        <summary>查看自动分镜与完整提示词</summary>
+        <div id="extend-shots"></div>
+      </details>
+    </div>
+  </section>
+
+  <!-- ================= 历史 ================= -->
+  <section class="card history-card">
+    <label class="lbl">持久化生成历史（点击卡片查看完整提示词）</label>
+    <div id="history" class="history-grid"><div class="hint">暂无记录</div></div>
+  </section>
+</main>
+
+<footer class="hint">
+  提示词规范来自 MiniMax-AI/MiniMax-H3 官方 h3-prompt-writing skill ·
+  生成通过本地 ComfyUI（fl2va / ref2va int8 权重）
+</footer>
+
+<div id="login-modal" class="modal hidden"><div class="modal-box">
+  <div class="modal-head"><b>登录 MiniMax H3 Studio</b><button id="login-close" class="ghost-btn">✕</button></div>
+  <form id="login-form" class="stack-form">
+    <label class="lbl">用户名</label>
+    <input id="login-username" autocomplete="username">
+    <label class="lbl">密码</label>
+    <input id="login-password" type="password" autocomplete="current-password">
+    <button class="accent-btn" type="submit">登录</button>
+    <span id="login-info" class="hint"></span>
+  </form>
+</div></div>
+
+<div id="admin-modal" class="modal hidden"><div class="modal-box admin-box">
+  <div class="modal-head">
+    <b>系统配置</b>
+    <button id="admin-close" class="ghost-btn">✕</button>
+  </div>
+  <nav class="admin-tabs">
+    <button data-apane="users" class="active">👥 账户</button>
+    <button data-apane="providers">🔌 AI API</button>
+    <button data-apane="skills">🧠 提示词 / Skill</button>
+    <button data-apane="operations">🧭 AI 操作</button>
+    <button data-apane="markets">🎲 随机卡池</button>
+  </nav>
+  <div id="apane-users" class="apane active"></div>
+  <div id="apane-providers" class="apane"></div>
+  <div id="apane-skills" class="apane"></div>
+  <div id="apane-operations" class="apane"></div>
+  <div id="apane-markets" class="apane"></div>
+</div></div>
+
+<script src="/auth.js?v=20260816"></script>
+<script src="/app.js?v=20260816"></script>
+<script src="/drama.js?v=20260816"></script>
+<script src="/admin.js?v=20260816"></script>
+</body>
+</html>

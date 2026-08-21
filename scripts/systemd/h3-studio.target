@@ -1,0 +1,7 @@
+[Unit]
+Description=H3 Studio 3.0 API and worker
+Wants=h3-studio-v3-api.service h3-studio-v3-worker.service
+After=h3-studio-v3-api.service h3-studio-v3-worker.service
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,169 @@
+from __future__ import annotations
+
+import copy
+from typing import Any
+
+from sqlalchemy import select
+
+import ai_config
+
+from .db import StudioConfigProfile, StudioProject, dumps, loads, new_id, now, session_scope
+
+
+CREATIVE_DEFAULTS: dict[str, Any] = {
+    "creative": {
+        "default_aspect": "16:9",
+        "default_resolution": "1152x640",
+        "default_duration": 5,
+        "default_style": "cinematic",
+        "auto_optimize_prompt": True,
+        "story_confirmation_gates": True,
+    },
+    "timeline": {
+        "transition": "cut",
+        "transition_seconds": 0.35,
+        "original_audio_gain": 1.0,
+        "subtitle_enabled": True,
+        "subtitle_burn_in": True,
+    },
+    "export": {
+        "container": "mp4",
+        "video_codec": "libx264",
+        "audio_codec": "aac",
+        "crf": 18,
+        "preview_height": 360,
+    },
+    "runtime": {
+        "gpu_slots": 1,
+        "task_lease_seconds": 60,
+        "max_task_attempts": 3,
+        "poll_seconds": 2,
+    },
+    "appearance": {"theme": "dark", "advanced_mode": False},
+}
+
+
+def _merge(base: dict, override: dict) -> dict:
+    result = copy.deepcopy(base)
+    for key, value in (override or {}).items():
+        if isinstance(value, dict) and isinstance(result.get(key), dict):
+            result[key] = _merge(result[key], value)
+        else:
+            result[key] = copy.deepcopy(value)
+    return result
+
+
+def schema() -> dict:
+    operation_groups = []
+    for op in ai_config.OPERATIONS:
+        fields = []
+        for key, field in op.get("fields", {}).items():
+            field_type = field.get("type", "string")
+            help_text = field.get("help", "")
+            fields.append({
+                "key": key,
+                "label": help_text.split("。")[0] or key.replace("_", " "),
+                "type": field_type,
+                "widget": {
+                    "bool": "switch", "number": "number", "int_or_null": "number",
+                    "array": "tags", "object": "key-value", "string": "text",
+                }.get(field_type, "text"),
+                "default": copy.deepcopy(field.get("default")),
+                "help": help_text,
+            })
+        operation_groups.append({
+            "key": op["key"], "name": op["name"], "group": op["group"],
+            "description": op["description"], "fields": fields,
+        })
+    return {
+        "version": 1,
+        "groups": [
+            {"key": "creative", "name": "创作默认值", "fields": [
+                {"key": "default_resolution", "label": "默认分辨率", "widget": "select", "options": ["1920x1080", "1152x640", "864x480", "720x1280"]},
+                {"key": "default_duration", "label": "默认镜头时长", "widget": "number", "min": 4, "max": 15, "unit": "秒"},
+                {"key": "auto_optimize_prompt", "label": "自动优化提示词", "widget": "switch"},
+                {"key": "story_confirmation_gates", "label": "故事阶段需要确认", "widget": "switch"},
+            ]},
+            {"key": "timeline", "name": "时间线与字幕", "fields": [
+                {"key": "transition", "label": "默认转场", "widget": "select", "options": ["cut", "fade", "black"]},
+                {"key": "transition_seconds", "label": "转场时长", "widget": "number", "min": 0, "max": 2, "unit": "秒"},
+                {"key": "subtitle_enabled", "label": "启用字幕", "widget": "switch"},
+                {"key": "subtitle_burn_in", "label": "字幕烧录", "widget": "switch"},
+            ]},
+            {"key": "export", "name": "导出", "fields": [
+                {"key": "crf", "label": "画质 CRF", "widget": "number", "min": 14, "max": 30},
+                {"key": "preview_height", "label": "代理预览高度", "widget": "number", "min": 240, "max": 720},
+            ]},
+        ],
+        "operations": operation_groups,
+        "precedence": ["builtin", "system", "user", "preset", "project", "task"],
+    }
+
+
+def effective(user: dict, project_id: str | None = None, task_override: dict | None = None) -> dict:
+    config = copy.deepcopy(CREATIVE_DEFAULTS)
+    config["operations"] = {op["key"]: ai_config.get(op["key"], user) for op in ai_config.OPERATIONS}
+    sources = {"builtin": True}
+    with session_scope() as session:
+        profiles = list(session.scalars(select(StudioConfigProfile).where(
+            (StudioConfigProfile.scope == "system") | (StudioConfigProfile.owner_id == user.get("id"))
+        )).all())
+        order = {"system": 0, "user": 1, "preset": 2, "project": 3}
+        for profile in sorted(profiles, key=lambda p: order.get(p.scope, 99)):
+            if profile.scope == "project" and profile.project_id != project_id:
+                continue
+            if profile.scope == "preset" and project_id:
+                project = session.get(StudioProject, project_id)
+                preset_id = loads(project.config_json, {}).get("preset_id") if project else None
+                if preset_id != profile.id:
+                    continue
+            config = _merge(config, loads(profile.config_json, {}))
+            sources[profile.scope] = profile.id
+        if project_id:
+            project = session.get(StudioProject, project_id)
+            if project:
+                config = _merge(config, loads(project.config_json, {}))
+                sources["project"] = project.id
+    if task_override:
+        config = _merge(config, task_override)
+        sources["task"] = True
+    return {"config": config, "sources": sources}
+
+
+def save_profile(user: dict, payload) -> dict:
+    if payload.scope == "system" and user.get("role") != "admin":
+        raise PermissionError("只有管理员可以修改系统配置")
+    if payload.scope == "project" and not payload.project_id:
+        raise ValueError("项目配置必须指定 project_id")
+    with session_scope() as session:
+        owner_id = None if payload.scope == "system" else user.get("id")
+        query = select(StudioConfigProfile).where(
+            StudioConfigProfile.scope == payload.scope,
+            StudioConfigProfile.owner_id == owner_id,
+            StudioConfigProfile.project_id == payload.project_id,
+            StudioConfigProfile.name == payload.name,
+        )
+        profile = session.scalar(query)
+        if profile and payload.version is not None and profile.version != payload.version:
+            raise RuntimeError("配置已被其他页面更新，请刷新后重试")
+        if not profile:
+            profile = StudioConfigProfile(
+                id=new_id("config"), owner_id=owner_id, scope=payload.scope,
+                project_id=payload.project_id, name=payload.name, config_json="{}",
+            )
+            session.add(profile)
+        profile.config_json = dumps(payload.config)
+        profile.version = int(profile.version or 0) + 1
+        profile.updated_at = now()
+        session.flush()
+        result = {"id": profile.id, "name": profile.name, "scope": profile.scope,
+                  "project_id": profile.project_id, "version": profile.version,
+                  "config": loads(profile.config_json, {})}
+    # Keep the proven legacy adapters and the new schema-driven UI on one
+    # source of truth while the domain algorithms are migrated incrementally.
+    if payload.scope in ("system", "user"):
+        scope = "global" if payload.scope == "system" else "user"
+        for operation_key, operation_config in (payload.config.get("operations") or {}).items():
+            if operation_key in {item["key"] for item in ai_config.OPERATIONS}:
+                ai_config.save(operation_key, operation_config, user, scope)
+    return result

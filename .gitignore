@@ -1,0 +1,26 @@
+.env
+data/
+__pycache__/
+server.log
+server.pid
+.venv-v3/
+frontend/node_modules/
+frontend/dist/
+v3_projects/
+*.v3.pid
+*.v3.log
+
+# Local runtime state and generated media
+projects/
+extensions/
+backend/data.db
+generation_history.json
+overnight_t2v_queue*_submitted.json
+*.sqlite3
+*.sqlite3-*
+*.mp4
+*.webm
+*.mov
+*.png
+*.jpg
+*.jpeg
