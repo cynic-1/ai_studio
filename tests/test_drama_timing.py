@@ -364,6 +364,33 @@ class DramaTimingTests(unittest.TestCase):
         finally:
             drama._ASSET_BATCH_JOBS.pop(job_id, None)
 
+    def test_voice_only_character_is_not_a_visual_asset_target(self):
+        voice = {
+            "id": "char_command", "name": "指挥",
+            "aliases": ["对讲机声音"], "appearance": "voice only, no visual",
+            "voice": "clear, authoritative, from a radio",
+            "asset": {"source": "none", "file": None},
+        }
+        visible = {
+            "id": "char_guard", "name": "保安",
+            "appearance": "adult man in a hotel security uniform",
+            "asset": {"source": "none", "file": None},
+        }
+        self.assertFalse(drama._character_requires_visual_asset(voice))
+        self.assertTrue(drama._character_requires_visual_asset(visible))
+        targets = drama._asset_batch_targets(
+            {"characters": [voice, visible]}, ["char"], False)
+        self.assertEqual([target["target_id"] for target in targets], ["char_guard"])
+
+        blockers, _warnings = drama._asset_preflight(
+            {"characters": [voice], "locations": [], "props": []},
+            [{"id": "shot_voice", "status": "pending",
+              "character_ids": ["char_command"], "props": [],
+              "location_id": "loc_empty"}],
+            ["shot_voice"],
+        )
+        self.assertEqual(blockers, [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -117,9 +117,21 @@ const stages = computed(() => ({
 
 const reviews = ref<Record<string, { confirmed: boolean }>>({})
 
+function isVisualCharacter(character: any) {
+  if (character?.visual_required === false || character?.voice_only === true) return false
+  const marker = [
+    character?.appearance, character?.visual_role, character?.role,
+    character?.notes, ...(character?.aliases || []),
+  ].filter(Boolean).join(' ').toLowerCase()
+  return !/(voice\s*[-_]?(only|over)|no\s+visual|audio\s*[-_]?only|仅声音|只有声音|无视觉|画外音|旁白|对讲机声音|不出镜)/i.test(marker)
+}
+
+const visualCharacters = computed(() => (bible.value?.characters || []).filter(isVisualCharacter))
+const voiceCharacters = computed(() => (bible.value?.characters || []).filter((item: any) => !isVisualCharacter(item)))
+
 // Paginated lists
 const pagedCharacters = computed(() => {
-  const chars = bible.value?.characters || []
+  const chars = visualCharacters.value
   return chars.slice(charPage.value * PAGE_SIZE, (charPage.value + 1) * PAGE_SIZE)
 })
 const pagedLocations = computed(() => {
@@ -130,7 +142,7 @@ const pagedProps = computed(() => {
   const p = bible.value?.props || []
   return p.slice(propPage.value * PAGE_SIZE, (propPage.value + 1) * PAGE_SIZE)
 })
-const charTotalPages = computed(() => Math.ceil((bible.value?.characters?.length || 0) / PAGE_SIZE))
+const charTotalPages = computed(() => Math.ceil(visualCharacters.value.length / PAGE_SIZE))
 const locTotalPages = computed(() => Math.ceil((bible.value?.locations?.length || 0) / PAGE_SIZE))
 const propTotalPages = computed(() => Math.ceil((bible.value?.props?.length || 0) / PAGE_SIZE))
 
@@ -725,9 +737,9 @@ watch(() => props.project, () => {
 
       <div class="world-sections">
         <!-- Characters -->
-        <div v-if="bible.characters?.length" class="world-group">
+        <div v-if="visualCharacters.length" class="world-group">
           <div class="world-group-header">
-            <h3 class="world-group-title"><span class="world-group-icon">👤</span>角色 Characters <span class="group-count">{{ bible.characters.length }}</span></h3>
+            <h3 class="world-group-title"><span class="world-group-icon">👤</span>角色 Characters <span class="group-count">{{ visualCharacters.length }}</span></h3>
             <div v-if="charTotalPages > 1" class="pagination">
               <button :disabled="charPage === 0" @click="charPage--">‹</button>
               <span>{{ charPage + 1 }} / {{ charTotalPages }}</span>
@@ -760,6 +772,11 @@ watch(() => props.project, () => {
               </div>
             </article>
           </div>
+        </div>
+
+        <div v-if="voiceCharacters.length" class="voice-character-note panel">
+          <b>🎙️ 声音角色 {{ voiceCharacters.length }} 个</b>
+          <span>{{ voiceCharacters.map((item:any) => item.name).join('、') }} 只通过对白、对讲机或画外音出场，不需要生成角色图片。</span>
         </div>
 
         <!-- Locations -->
@@ -1343,6 +1360,9 @@ watch(() => props.project, () => {
 .world-group-header { display: flex; justify-content: space-between; align-items: center; padding-bottom: .5rem; border-bottom: 1px solid rgba(255,255,255,.06); }
 .world-group-title { display: flex; align-items: center; gap: .5rem; font-size: 1rem; font-weight: 600; color: rgba(255,255,255,.85); margin: 0; }
 .world-group-icon { font-size: 1.1rem; }
+.voice-character-note { display: flex; flex-direction: column; gap: .3rem; border-color: rgba(185,173,255,.16); background: rgba(185,173,255,.045); }
+.voice-character-note b { color: #d9d2ff; font-size: .86rem; }
+.voice-character-note span { color: rgba(255,255,255,.52); font-size: .78rem; line-height: 1.5; }
 .group-count { background: rgba(255,255,255,.08); padding: .1rem .5rem; border-radius: 999px; font-size: .72rem; color: rgba(255,255,255,.5); font-weight: 400; }
 .pagination { display: flex; align-items: center; gap: .5rem; }
 .pagination button { width: 28px; height: 28px; border: 1px solid rgba(255,255,255,.12); background: transparent; color: rgba(255,255,255,.6); border-radius: 6px; cursor: pointer; font-size: .9rem; }

@@ -1373,6 +1373,8 @@ def generate_asset_image(pid: str, kind: str, target_id: str, extra: str = "",
         char_obj = next((c for c in bible.get("characters", []) if c["id"] == target_id), None)
         if char_obj is None:
             raise ValueError("unknown character id")
+        if not _character_requires_visual_asset(char_obj):
+            raise ValueError(f"角色 {char_obj.get('name', target_id)} 是声音角色，不需要生成视觉资产")
         personality = (char_obj.get("personality") or "").strip()
         reg = f" Personality register: {personality}." if personality else ""
         if kind == "char":
@@ -1574,6 +1576,8 @@ def _asset_batch_targets(bible: dict, kinds: list[str], force: bool) -> list[dic
     """
     targets = []
     for ch in bible.get("characters", []):
+        if not _character_requires_visual_asset(ch):
+            continue
         if "char" in kinds:
             has = bool((ch.get("asset") or {}).get("file"))
             if force or not has:
@@ -2162,6 +2166,30 @@ def _local_asset_present(pid: str, entry: dict, target_id: str) -> bool:
     return os.path.isfile(os.path.join(project_dir(pid), "assets", f"{target_id}.png"))
 
 
+def _character_requires_visual_asset(character: dict) -> bool:
+    """Return whether a Bible character needs a generated visual reference.
+
+    A screenplay may contain off-screen voices (radio dispatch, narration,
+    intercom, etc.). They remain valid speakers in the script, but asking the
+    image provider for a character sheet for them is both wasteful and
+    misleading.
+    """
+    if character.get("visual_required") is False or character.get("voice_only") is True:
+        return False
+    fields = [
+        character.get("appearance"), character.get("visual_role"),
+        character.get("role"), character.get("notes"),
+        " ".join(str(alias) for alias in (character.get("aliases") or [])),
+    ]
+    marker = " ".join(str(value or "") for value in fields).strip().lower()
+    return not bool(re.search(
+        r"voice\s*[-_]?(?:only|over)|no\s+visual|audio\s*[-_]?only|"
+        r"仅声音|只有声音|无视觉|画外音|旁白|对讲机声音|不出镜",
+        marker,
+        flags=re.IGNORECASE,
+    ))
+
+
 def _asset_preflight(bible: dict, shots: list[dict], shot_ids: list[str] | None = None,
                      pid: str | None = None) -> tuple[list[str], list[str]]:
     """Check that every shot about to render has its identity/world assets ready.
@@ -2182,6 +2210,8 @@ def _asset_preflight(bible: dict, shots: list[dict], shot_ids: list[str] | None 
             continue
         for cid in (s.get("character_ids") or []):
             ch = chars.get(cid)
+            if ch and not _character_requires_visual_asset(ch):
+                continue
             if ch and not (ch.get("asset") or {}).get("file"):
                 blockers.append(f"{s['id']}: 角色 {ch.get('name', cid)} 缺少人物参考图")
             elif ch and pid and not _local_asset_present(pid, ch, cid):
@@ -2738,6 +2768,11 @@ def _blocking_anchor(location_id: str, shot: dict, bible: dict,
                 if l["id"] == location_id), {})
     positions = dict(loc.get("cast_positions") or {})
     template = _BLOCKING_TEMPLATES.get(location_id or "")
+    candidate_ids = list(ref_chars) if ref_chars is not None else list(shot.get("character_ids") or [])
+    visual_ids = {
+        c.get("id") for c in bible.get("characters", [])
+        if c.get("id") in candidate_ids and _character_requires_visual_asset(c)
+    }
     if _is_car_location(loc):
         seating = _coerce_seating(shot, bible)
         # The bible's cast_positions are the primary staging facts. The shot's
@@ -2745,12 +2780,12 @@ def _blocking_anchor(location_id: str, shot: dict, bible: dict,
         # driver and the outside crowd never get wrongly moved to a passenger seat.
         for cid, state in seating.items():
             positions[cid] = _car_seat_position(state)
-        for cid in (ref_chars or shot.get("character_ids") or []):
+        for cid in visual_ids:
             if cid not in positions:
                 positions[cid] = _car_seat_position("rear")
     if positions:
         in_shot = [c["id"] for c in bible.get("characters", [])
-                   if c["id"] in (ref_chars or shot.get("character_ids") or [])]
+                   if c["id"] in visual_ids]
         locked = [f"{next((c['name'] for c in bible['characters'] if c['id'] == cid), cid)} "
                   f"= {positions[cid]}" for cid in in_shot if cid in positions]
         if locked:
@@ -2762,7 +2797,7 @@ def _blocking_anchor(location_id: str, shot: dict, bible: dict,
                     "camera side and subject scale stay fixed; left/right are never mirrored.")
     chars = bible.get("characters", [])
     by_id = {c["id"]: c.get("name", c["id"]) for c in chars}
-    present = [by_id.get(cid, cid) for cid in (ref_chars or shot.get("character_ids") or [])]
+    present = [by_id.get(cid, cid) for cid in visual_ids]
     if present:
         template += f" Characters in frame: {', '.join(present)}."
     elif not shot.get("props"):
@@ -2778,7 +2813,9 @@ def _speaker_exclusivity(shot: dict, refs: list[dict], chars: list[dict],
                          speaker_ids: dict, speaker_id: str, who: str) -> str:
     """Official H3 speaker rule: exactly one visible speaker per line; every other
     on-screen character keeps lips closed and silent (kills dialogue stealing)."""
-    others = [c for c in (shot.get("character_ids") or []) if c != speaker_id]
+    by_id = {c.get("id"): c for c in chars}
+    others = [c for c in (shot.get("character_ids") or [])
+              if c != speaker_id and _character_requires_visual_asset(by_id.get(c, {}))]
     if not others:
         return (f" Only {who} speaks; no other on-screen character speaks or moves lips.")
     lip_labels, crowd = [], []
@@ -2814,10 +2851,13 @@ def _eyelines_block(shot: dict, chars: list[dict]) -> str:
     custom = (shot.get("eyelines") or "").strip()
     if custom:
         return f"GAZE / EYELINES: {custom}"
-    speakers = [l.get("speaker_id") for l in shot.get("dialogue", []) if l.get("speaker_id")]
-    by_id = {c["id"]: c.get("name", c["id"]) for c in chars}
+    by_id = {c["id"]: c for c in chars}
+    speakers = [l.get("speaker_id") for l in shot.get("dialogue", [])
+                if l.get("speaker_id") and
+                _character_requires_visual_asset(by_id.get(l.get("speaker_id"), {}))]
+    names_by_id = {c["id"]: c.get("name", c["id"]) for c in chars}
     if speakers:
-        names = " and ".join(dict.fromkeys(by_id.get(s, s) for s in speakers))
+        names = " and ".join(dict.fromkeys(names_by_id.get(s, s) for s in speakers))
         return (f"GAZE / EYELINES: while {names} speak, each speaker's eyes work on the task — "
                 f"checking the listener's reaction, registering whether the point landed — never "
                 f"blank or glassy. Listeners hold the speaker's gaze with natural blinking. "
@@ -2906,10 +2946,11 @@ def _resolve_shot_refs(bible: dict, shot: dict,
     # -- collect candidates: char_id -> source
     char_sources: dict[str, str] = {}
     for cid in (shot.get("character_ids") or []):
-        if cid in char_by_id:
+        if cid in char_by_id and _character_requires_visual_asset(char_by_id[cid]):
             char_sources[cid] = "registered"
     for cid in speakers:
-        if cid in char_by_id and cid not in char_sources:
+        if (cid in char_by_id and _character_requires_visual_asset(char_by_id[cid])
+                and cid not in char_sources):
             char_sources[cid] = "registered"
     text_hint = " ".join(filter(None, [
         str(shot.get("action_en") or ""), str(shot.get("director_notes") or ""),
@@ -2920,6 +2961,8 @@ def _resolve_shot_refs(bible: dict, shot: dict,
     ])).lower()
     has_registered = bool(char_sources)
     for c in chars:
+        if not _character_requires_visual_asset(c):
+            continue
         if c["id"] in char_sources:
             continue
         is_crowd = ("shadow" in c["id"] or "crowd" in c["id"] or "silhouette" in c["id"]
@@ -3325,7 +3368,9 @@ def build_shot_prompt_i2v(bible: dict, shot: dict) -> str:
     action_prose = " ".join(_strip_time_anchors(action_en).split()) or action_en
     action_prose = " ".join(action_prose.split())
 
-    shot_chars = [c for c in chars if c["id"] in (shot.get("character_ids") or [])]
+    shot_chars = [c for c in chars
+                  if c["id"] in (shot.get("character_ids") or [])
+                  and _character_requires_visual_asset(c)]
     names = " and ".join(c.get("name", c["id"]) for c in shot_chars) or "the cast"
 
     parts: list[str] = []
@@ -3578,7 +3623,8 @@ def _build_keyframe_prompt(bible: dict, shot: dict,
     locs = {l["id"]: l for l in bible.get("locations", [])}
     loc = locs.get(shot.get("location_id")) or {}
     style = (bible.get("style", {}).get("header", "") or "Cinematic").strip()
-    shot_chars = [by_id[cid] for cid in (shot.get("character_ids") or []) if cid in by_id]
+    shot_chars = [by_id[cid] for cid in (shot.get("character_ids") or [])
+                  if cid in by_id and _character_requires_visual_asset(by_id[cid])]
 
     parts: list[str] = []
     parts.append(f"{style}")
