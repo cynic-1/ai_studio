@@ -48,6 +48,7 @@ const structuredForm = ref<Record<string, any>>({})
 const structuredOriginal = ref<Record<string, any>>({})
 const structuredFocused = ref<string | null>(null)
 const errorMsg = ref('')
+const previousReadiness = ref({ bible: false, shots: false })
 
 function showError(msg: string) {
   errorMsg.value = msg
@@ -547,8 +548,17 @@ function dateLabel(ts: number | string) {
 
 watch(() => props.project, () => {
   if (!resolutionTouched.value) outputResolution.value = projectResolution()
-  if (bible.value?.characters?.length && stage.value === 'story') stage.value = 'world'
-  if (shots.value.length && stage.value === 'world') stage.value = 'shots'
+  const hasBible = Boolean(bible.value?.characters?.length)
+  const hasShots = shots.value.length > 0
+  // Advance only when a stage becomes ready for the first time. A normal
+  // project refresh must never override a page the user deliberately chose.
+  if (!previousReadiness.value.bible && hasBible && stage.value === 'story') {
+    stage.value = 'world'
+  }
+  if (!previousReadiness.value.shots && hasShots && stage.value === 'world') {
+    stage.value = 'shots'
+  }
+  previousReadiness.value = { bible: hasBible, shots: hasShots }
 }, { deep: true, immediate: true })
 </script>
 
