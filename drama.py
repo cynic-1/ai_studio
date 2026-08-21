@@ -3833,7 +3833,11 @@ def _camera_scale(camera: str | None) -> str:
 def _continuity_boundary_mode(prev: dict | None, shot: dict,
                               direct_limit: int = 2) -> str:
     """Choose direct tail reuse, a clean reframe, or an independent scene start."""
-    if not prev or not prev.get("last_frame"):
+    # Draft and final stages persist their tails under different names.  The
+    # continuity classifier must inspect the tail belonging to the same stage;
+    # otherwise every draft shot is incorrectly treated as an independent start
+    # and loses the cheap H3 I2V hand-off.
+    if not prev or not (prev.get("last_frame") or prev.get("last_frame_draft")):
         return "independent"
     if (prev.get("scene_id") != shot.get("scene_id") or
             prev.get("location_id") != shot.get("location_id")):
@@ -3871,7 +3875,7 @@ def _continuity_identity_boundary(prev: dict | None, shot: dict) -> bool:
 def _can_reuse_previous_tail(prev: dict | None, shot: dict,
                              boundary_mode: str | None = None) -> bool:
     """Return True only for a spatially compatible direct-tail transition."""
-    if not prev or not prev.get("last_frame"):
+    if not prev or not (prev.get("last_frame") or prev.get("last_frame_draft")):
         return False
     mode = boundary_mode or _continuity_boundary_mode(prev, shot)
     return mode == "direct" and not _continuity_identity_boundary(prev, shot)
@@ -4357,7 +4361,14 @@ class DramaRunner:
                 # the image provider.  H3 receives the newly reconstructed PNG, which
                 # breaks the lossy video->video feedback chain.
                 composed_keyframe_ref = None
-                anchored = continuity_cfg.get("anchor_keyframes", True)
+                # Draft renders are the prompt/debug loop and must reach H3
+                # quickly.  The image-provider anchor reconstruction is an
+                # expensive preflight step (and therefore makes ComfyUI look
+                # idle while a shot is still queued).  Keep that quality gate
+                # for final renders only; draft continuity uses the normal
+                # H3 reference/tail contract and never waits on image upscaling.
+                anchored = (quality != "draft" and
+                            continuity_cfg.get("anchor_keyframes", True))
                 # A scene/cast/prop boundary starts from a target-owned clean
                 # composition. For camera-only reframes, the previous tail remains
                 # useful as an image-edit source because the identity contract is
@@ -4453,8 +4464,15 @@ class DramaRunner:
                     else:
                         prompt = build_shot_prompt_i2v(bible, shot)
                         draft_zh = build_shot_prompt_zh_i2v(bible, shot)
-                        prompt = _enhance_default_shot_prompt(
-                            pid, bible, shot, prompt, "i2v", draft_zh=draft_zh)
+                        if quality == "draft":
+                            # The debug pass must get to ComfyUI without two
+                            # serial LLM quality-pass calls.  The deterministic
+                            # H3 prompt is already persisted by shot planning;
+                            # the final pass applies the full enhancement.
+                            shot["prompt_zh"] = draft_zh
+                        else:
+                            prompt = _enhance_default_shot_prompt(
+                                pid, bible, shot, prompt, "i2v", draft_zh=draft_zh)
                     # Keep the exact first-frame file as Picture 1 while adding
                     # the current Production Bible character images as Picture
                     # 2..N.  The local H3 I2V node treats these as immutable
@@ -4517,8 +4535,11 @@ class DramaRunner:
                         prompt, ref_pictures = build_shot_prompt(bible, shot, cont_ref, extra_refs)
                         draft_zh, _ = build_shot_prompt_zh(
                             bible, shot, cont_ref, extra_refs)
-                        prompt = _enhance_default_shot_prompt(
-                            pid, bible, shot, prompt, "r2v", ref_pictures, draft_zh)
+                        if quality == "draft":
+                            shot["prompt_zh"] = draft_zh
+                        else:
+                            prompt = _enhance_default_shot_prompt(
+                                pid, bible, shot, prompt, "r2v", ref_pictures, draft_zh)
                         shot["prompt"], shot["ref_pictures"] = prompt, ref_pictures
                         shot["prompt_zh"] = shot.get("auto_prompt_zh") or draft_zh
                     shot["generation_mode"] = "r2v"
