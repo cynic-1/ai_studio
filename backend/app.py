@@ -20,6 +20,7 @@ from sqlalchemy import select
 
 import comfyui_client as cc
 import drama as dr
+import extensions as ext
 import image_gen as image_provider
 import h3_capabilities
 import prompt_enhancer as prompt_provider
@@ -283,6 +284,8 @@ def get_project(project_id: str, user: User):
     if result.get("legacy_type") == "drama" and result.get("legacy_id"):
         try:
             result["story"] = dr.get_project(result["legacy_id"], user)
+            result["story"]["consistency_summary"] = dr.consistency_audit(
+                result["legacy_id"], apply=False)
         except Exception as exc:
             result["story_error"] = str(exc)
     result["tasks"] = tasks.list_tasks(user, project_id, 50)
@@ -435,6 +438,9 @@ def story_asset_request(project_id: str, kind: str, target_id: str, user: User):
         "request": request_snapshot,
         "request_history": asset.get("request_history", []),
         "last_failed_request": asset.get("last_failed_request"),
+        "qa": asset.get("qa"),
+        "candidate_history": asset.get("candidate_history", []),
+        "spec_hash": asset.get("spec_hash"),
         "available_references": candidates,
         "selected_reference_ids": selected_reference_ids,
         "max_reference_images": max_reference_images,
@@ -459,11 +465,17 @@ def story_asset_select_version(project_id: str, kind: str, target_id: str, versi
     selected = _match_asset_version(asset, version)
     if not entry or not selected:
         raise HTTPException(404, "图片版本不存在")
+    expected_hash = (entry.get("_consistency") or {}).get("spec_hash")
+    if selected.get("spec_hash") != expected_hash or (selected.get("qa") or {}).get("status") != "passed":
+        raise ValueError("该资产版本不匹配当前 Bible 或未通过视觉质检，不能挂载为正式参考图")
     entry["asset"] = {
         **asset,
         "file": selected.get("file"),
         "local": selected.get("local"),
         "version": selected.get("version"),
+        "spec_hash": selected.get("spec_hash"),
+        "qa": selected.get("qa"),
+        "status": "ready",
     }
     dr._save_bible(project.legacy_id, story["bible"])
     return {"ok": True, "version": selected.get("version"), "asset": entry["asset"]}
@@ -579,13 +591,19 @@ def shot_request(project_id: str, shot_id: str, user: User):
     snapshot = shot.get("request_snapshot")
     if not snapshot:
         meta = story.get("meta") or {}
-        width, height = meta.get("resolution", [864, 480])
+        width, height = meta.get("resolution", [1152, 640])
         seed = int(shot.get("seed") or 0)
         prompt = shot.get("prompt") or shot.get("prompt_zh") or ""
         if shot.get("first_frame_ref"):
+            # Preserve the hybrid I2V contract when reconstructing an older
+            # snapshot: Picture 1 is the hard first frame, while later pictures
+            # are immutable identity/pose references accepted by H3.
+            i2v_refs = [r.get("file") for r in references
+                        if r.get("file") and int(r.get("picture_idx", 1) or 1) > 1]
             graph = cc.build_t2v_graph(
                 prompt, int(width), int(height), float(shot.get("duration", 5)), seed,
-                int(meta.get("steps", 15)), first_frame=shot.get("first_frame_ref"),
+                int(meta.get("steps", cc.default_steps())), first_frame=shot.get("first_frame_ref"),
+                reference_images=i2v_refs,
                 prefix=f"video/MiniMax_H3_{shot_id}",
             )
             snapshot = {
@@ -593,7 +611,7 @@ def shot_request(project_id: str, shot_id: str, user: User):
                 "capture_note": "该镜头生成时尚未保存原始请求图；以下内容由已保存的提示词、参数和首帧连续性参考重建。",
                 "client_id": "drama-runner", "operation": "MiniMax H3 I2VA (first-frame continuity)",
                 "parameters": {"width": width, "height": height, "duration": shot.get("duration"),
-                               "steps": meta.get("steps", 15), "seed": seed,
+                               "steps": meta.get("steps", cc.default_steps()), "seed": seed,
                                "first_frame": shot.get("first_frame_ref")},
                 "references": shot.get("ref_pictures", []), "prompt": prompt, "graph": graph,
                 "anchor_references": anchor_references,
@@ -602,7 +620,7 @@ def shot_request(project_id: str, shot_id: str, user: User):
         else:
             graph = cc.build_r2v_graph(
                 prompt, int(width), int(height), float(shot.get("duration", 5)), seed,
-                int(meta.get("steps", 15)), ref_images=[r.get("file") for r in references if r.get("file")],
+                int(meta.get("steps", cc.default_steps())), ref_images=[r.get("file") for r in references if r.get("file")],
                 ref_image_size="match", prefix=f"video/MiniMax_H3_{shot_id}",
             )
             snapshot = {
@@ -610,7 +628,7 @@ def shot_request(project_id: str, shot_id: str, user: User):
                 "capture_note": "该镜头生成时尚未保存原始请求图；以下内容由已保存的提示词、参数和参考图重建。",
                 "client_id": "drama-runner", "operation": "MiniMax H3 Ref2VA",
                 "parameters": {"width": width, "height": height, "duration": shot.get("duration"),
-                               "steps": meta.get("steps", 15), "seed": seed, "ref_image_size": "match"},
+                               "steps": meta.get("steps", cc.default_steps()), "seed": seed, "ref_image_size": "match"},
                 "references": shot.get("ref_pictures", []), "prompt": prompt, "graph": graph,
                 "anchor_references": anchor_references,
                 "prompt_id": shot.get("prompt_id"),
@@ -635,6 +653,23 @@ def shot_request(project_id: str, shot_id: str, user: User):
     }
 
 
+def _shot_keyframe_path(entry: Any) -> str:
+    """Keyframes are stored as project-relative paths.
+
+    The UI round-trips whatever it renders, so a view-model shape may come back
+    here; anything that is not a path inside the project is a 400, not the 500
+    ``drama.edit_shot`` used to raise from ``os.path.join``.
+    """
+    if isinstance(entry, str) and entry.strip():
+        return entry.strip()
+    if isinstance(entry, dict):
+        for key in ("local", "file", "path"):
+            value = entry.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    raise ValueError("关键帧必须是项目内的图片路径")
+
+
 @app.post("/api/v2/projects/{project_id}/shots/{shot_id}/edit")
 def story_shot_edit(project_id: str, shot_id: str, payload: dict[str, Any],
                     request: Request, user: User):
@@ -647,6 +682,9 @@ def story_shot_edit(project_id: str, shot_id: str, payload: dict[str, Any],
         "visual_en", "psychology_en", "dialogue_direction_en",
     }
     patch = {key: value for key, value in payload.items() if key in allowed}
+    if "keyframes" in patch:
+        patch["keyframes"] = [_shot_keyframe_path(item)
+                              for item in (patch["keyframes"] or [])]
     if not patch:
         raise ValueError("没有可保存的镜头修改")
     return dr.edit_shot(project.legacy_id, shot_id, patch)
@@ -665,6 +703,28 @@ async def story_shot_keyframe(project_id: str, shot_id: str, request: Request,
         raise ValueError("关键帧图片不能超过 30MB")
     return dr.upload_shot_keyframe(project.legacy_id, shot_id, data,
                                    file.filename or "keyframe.png")
+
+
+@app.get("/api/v2/projects/{project_id}/shots/{shot_id}/keyframes/{index}/file")
+def story_shot_keyframe_file(project_id: str, shot_id: str, index: int, user: User):
+    """Serve one attached keyframe of a shot.
+
+    The legacy runner stores keyframes as project-relative paths, which the
+    browser cannot resolve from ``/projects/<id>``; without this route the
+    reference tab showed nothing but broken images.
+    """
+    project, story = _story_data(project_id, user)
+    shot = next((item for item in story.get("shots", []) if item.get("id") == shot_id), None)
+    if not shot:
+        raise HTTPException(404, "分镜不存在")
+    frames = shot.get("keyframes") or []
+    if not 0 <= index < len(frames):
+        raise HTTPException(404, "关键帧不存在")
+    entry = frames[index]
+    relative = entry if isinstance(entry, str) else (entry or {}).get("local") or (entry or {}).get("file")
+    if not relative:
+        raise HTTPException(404, "关键帧没有可读取的文件")
+    return _story_media_response(project.legacy_id, "", str(relative))
 
 
 @app.get("/api/v2/projects/{project_id}/shots/{shot_id}/anchor-keyframe")
@@ -694,6 +754,41 @@ def story_shot_anchor_select(project_id: str, shot_id: str, payload: dict[str, A
     return dr.select_shot_anchor_keyframe(project.legacy_id, shot_id, cache_key)
 
 
+def _sync_story_render_settings(project: StudioProject, config: dict) -> None:
+    """Mirror the project-level render choice into the legacy story runner."""
+    if project.kind != "story" or not project.legacy_id:
+        return
+    creative = (config.get("creative") or {})
+    resolution = creative.get("default_resolution")
+    steps = creative.get("default_steps")
+    if resolution or steps is not None:
+        dr.update_project_render_settings(project.legacy_id, resolution, steps)
+
+
+@app.post("/api/v2/projects/{project_id}/config/revert-defaults")
+def revert_project_config(project_id: str, request: Request, user: User):
+    """Re-snapshot a project's config from the user's *current* defaults.
+
+    ``create_project`` freezes the effective config into the project, and the
+    renderer reads that snapshot — so editing global settings never reached
+    projects created earlier. This makes the re-adoption explicit rather than
+    silently breaking the "history is immutable" promise.
+    """
+    csrf_guard(request)
+    # Resolved outside the write session: intentionally WITHOUT project_id, so
+    # the project layer cannot feed its own stale snapshot back in.
+    fresh = config_service.effective(user).get("config", {})
+    with session_scope() as session:
+        project = visible_project(session, project_id, user)
+        if not project: raise HTTPException(404, "项目不存在")
+        project.config_json = dumps(fresh)
+        _sync_story_render_settings(project, fresh)
+        project.updated_at = now()
+        session.flush()
+        cover_asset = session.get(StudioAsset, project.cover_asset_id) if project.cover_asset_id else None
+        return project_out(project, cover_asset)
+
+
 @app.patch("/api/v2/projects/{project_id}")
 def patch_project(project_id: str, payload: ProjectPatch, request: Request, user: User):
     csrf_guard(request)
@@ -707,11 +802,7 @@ def patch_project(project_id: str, payload: ProjectPatch, request: Request, user
             # Keep the legacy story runner in sync with the project-level
             # render choice. This lets the story workspace change resolution
             # after analysis without rebuilding the Bible or script.
-            if project.kind == "story" and project.legacy_id:
-                creative = (payload.config.get("creative") or {})
-                selected_resolution = creative.get("default_resolution")
-                if selected_resolution:
-                    dr.update_project_render_settings(project.legacy_id, selected_resolution)
+            _sync_story_render_settings(project, payload.config)
         if payload.document is not None: project.document_json = dumps(payload.document)
         project.updated_at = now()
         session.flush()
@@ -788,6 +879,25 @@ async def upload_asset(project_id: str, request: Request, user: User,
         return asset_out(asset)
 
 
+def _media_roots() -> list[Path]:
+    """The only directories an asset file may legitimately live in.
+
+    The previous check anchored on ``Path(__file__).parents[2]``, i.e. whatever
+    tree the app happens to be checked out into. That whitelisted far too much
+    (``.venv``, ``data/studio.sqlite3``, any sibling project) *and* still refused
+    to serve a deployment that uses the documented ``H3_PROJECT_MEDIA_DIR`` to
+    keep media elsewhere. Three roots are genuinely in use — v3 project media,
+    the legacy drama workspace, and the 续写 extensions store — so each is
+    referenced through its owning module rather than guessed at.
+    """
+    return [Path(PROJECT_MEDIA_DIR).resolve(), Path(dr.PROJECTS).resolve(),
+            Path(ext.ROOT).resolve()]
+
+
+def _within_media_roots(path: Path) -> bool:
+    return any(path == root or root in path.parents for root in _media_roots())
+
+
 @app.get("/api/v2/assets/{asset_id}/file")
 def asset_file(asset_id: str, user: User):
     with session_scope() as session:
@@ -805,8 +915,7 @@ def asset_file(asset_id: str, user: User):
     if uri.startswith("legacy-generation://"):
         raise HTTPException(404, "旧记录没有可用输出文件")
     path = Path(uri).resolve()
-    allowed = Path(__file__).resolve().parents[2]
-    if allowed not in path.parents or not path.is_file():
+    if not _within_media_roots(path) or not path.is_file():
         raise HTTPException(404, "素材文件不存在")
     return FileResponse(path, media_type=media_type, filename=name, content_disposition_type="inline")
 
@@ -987,13 +1096,21 @@ def delete_market(market_id: int, request: Request, user: User):
 
 
 @app.get("/api/v2/projects/{project_id}/exports/{filename}")
-def export_file(project_id: str, filename: str, user: User):
+def export_file(project_id: str, filename: str, user: User, v: int | None = Query(None, ge=0)):
     with session_scope() as session:
         if not visible_project(session, project_id, user): raise HTTPException(404, "项目不存在")
     if filename not in {"preview.mp4", "final.mp4"}: raise HTTPException(404, "导出文件不存在")
     path = PROJECT_MEDIA_DIR / project_id / "exports" / filename
     if not path.is_file(): raise HTTPException(404, "导出文件不存在")
-    return FileResponse(path, media_type="video/mp4", filename=filename, content_disposition_type="inline")
+    # Render results overwrite a fixed filename. When the caller supplied the
+    # render's version token the URL is effectively immutable and can be cached
+    # hard; otherwise always revalidate so a fresh render is never hidden behind
+    # a stale browser cache.
+    cache = ("private, max-age=31536000, immutable" if v is not None
+             else "private, no-cache")
+    return FileResponse(path, media_type="video/mp4", filename=filename,
+                        content_disposition_type="inline",
+                        headers={"Cache-Control": cache})
 
 
 if (FRONTEND_DIST / "assets").is_dir():

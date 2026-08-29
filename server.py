@@ -59,16 +59,18 @@ def _queue_generation(payload: dict, prefix: str | None = None) -> str:
     prompt = (payload.get("prompt") or "").strip()
     if not prompt:
         raise ValueError("prompt is empty")
-    width, height = int(payload.get("width", 1344)), int(payload.get("height", 768))
-    seconds = float(payload.get("duration", 5))
+    width = int(payload.get("width", cc.default_width()))
+    height = int(payload.get("height", cc.default_height()))
+    seconds = float(payload.get("duration", cc.default_duration()))
     steps = int(payload.get("steps", cc.default_steps()))
     seed = payload.get("seed")
     seed = int(seed) if seed not in (None, "", "random") else secrets.randbits(48)
-    if mode in ("t2v", "i2v", "l2v", "fl2v"):
+    if mode in ("t2v", "i2v", "i2v_ref", "l2v", "fl2v", "fl2v_ref"):
         graph = cc.build_t2v_graph(
             prompt, width, height, seconds, seed, steps,
             first_frame=payload.get("first_frame") or None,
             last_frame=payload.get("last_frame") or None,
+            reference_images=payload.get("ref_images") or None,
             prefix=prefix or "video/MiniMax_H3_t2v")
     elif mode == "r2v":
         graph = cc.build_r2v_graph(
@@ -199,9 +201,9 @@ def _fork_generation(record_id: str, user: dict) -> dict:
     request = dict(record.get("request") or {})
     request.setdefault("mode", record.get("mode", "t2v"))
     request.setdefault("prompt", record.get("prompt", ""))
-    request.setdefault("width", (record.get("params") or {}).get("width", 1344))
-    request.setdefault("height", (record.get("params") or {}).get("height", 768))
-    request.setdefault("duration", (record.get("params") or {}).get("duration", 5))
+    request.setdefault("width", (record.get("params") or {}).get("width", cc.default_width()))
+    request.setdefault("height", (record.get("params") or {}).get("height", cc.default_height()))
+    request.setdefault("duration", (record.get("params") or {}).get("duration", cc.default_duration()))
     request.setdefault("steps", (record.get("params") or {}).get("steps", cc.default_steps()))
     request["seed"] = "random"
     title = (record.get("title") or record.get("prompt_short") or "Fork") + " (Fork)"
@@ -553,7 +555,7 @@ class Handler(BaseHTTPRequestHandler):
     def _enhance(self):
         data = self._body_json()
         mode = data.get("mode", "t2v")
-        if mode not in ("t2v", "i2v", "l2v", "fl2v", "r2v"):
+        if mode not in ("t2v", "i2v", "i2v_ref", "l2v", "fl2v", "fl2v_ref", "r2v"):
             return self._err("invalid mode")
         out = pe.enhance(
             mode=mode,
@@ -570,9 +572,9 @@ class Handler(BaseHTTPRequestHandler):
     def _generate(self):
         data = self._body_json()
         data.setdefault("mode", "t2v")
-        data.setdefault("width", 1344)
-        data.setdefault("height", 768)
-        data.setdefault("duration", 5)
+        data.setdefault("width", cc.default_width())
+        data.setdefault("height", cc.default_height())
+        data.setdefault("duration", cc.default_duration())
         data.setdefault("steps", cc.default_steps())
         data.setdefault("seed", "random")
         data["prompt"] = (data.get("prompt") or "").strip()
@@ -583,8 +585,9 @@ class Handler(BaseHTTPRequestHandler):
     def _random_batch(self):
         data = self._body_json()
         count = max(1, min(30, int(data.get("count", 4))))
-        duration = float(data.get("duration", 5))
+        duration = float(data.get("duration", cc.default_duration()))
         steps = int(data.get("steps", cc.default_steps()))
+        batch_seed = data.get("seed")
         market_id = data.get("market_id") or data.get("market")
         market = store.get_market(market_id, self.user)
         if market is None:
@@ -600,7 +603,8 @@ class Handler(BaseHTTPRequestHandler):
         for card in cards:
             payload = {
                 "mode": "t2v", "prompt": card["prompt"], "width": width, "height": height,
-                "duration": duration, "steps": steps, "seed": "random",
+                "duration": duration, "steps": steps,
+                "seed": batch_seed if batch_seed not in (None, "") else "random",
             }
             out = _submit_generation(payload, self.user, title="🎲 " + card["title"],
                                      prefix="video/MiniMax_H3_random")
@@ -743,10 +747,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(dr.regenerate_shot_prompt(
                 pid, data.get("shot_id", ""), data.get("prompt_zh", "")))
         if path == "/api/drama/run":
+            quality = data.get("quality", "final") if data.get("quality") in ("draft", "final") else "final"
             if data.get("force"):
                 dr.reset_shots(pid, data.get("shot_ids"))
-            preflight = dr.preflight_shots(pid, data.get("shot_ids"))
-            quality = data.get("quality", "final") if data.get("quality") in ("draft", "final") else "final"
+            preflight = dr.preflight_shots(pid, data.get("shot_ids"), quality=quality)
             return self._json({"status": dr.RUNNER.start(pid, data.get("shot_ids"), quality=quality),
                                "repair": {"changed": preflight["changed"]},
                                "quality": quality,

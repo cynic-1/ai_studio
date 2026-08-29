@@ -15,9 +15,11 @@ foreign base_url):
   3. ANTHROPIC_* env / Claude Code settings.json fallback
 """
 
+import base64
 import json
 import os
 import re
+import subprocess
 import time
 import urllib.error
 import urllib.request
@@ -140,6 +142,18 @@ def _llm_protocols(cfg: dict, provider_extra: dict) -> list[str]:
     return ["anthropic", "responses", "openai"] if "/anthropic" in cfg.get("base_url", "") else ["responses", "openai", "anthropic"]
 
 
+def _request_body_overrides(provider_extra: dict) -> dict:
+    """Return provider-specific, non-secret JSON fields for compatible APIs.
+
+    Some OpenAI-compatible providers expose useful controls outside the shared
+    API surface.  For example, DashScope accepts ``enable_thinking`` to keep a
+    visual QA call in its fast, non-thinking mode.  Keeping these fields on the
+    provider avoids hard-coding one vendor into the drama pipeline.
+    """
+    value = provider_extra.get("request_body") or {}
+    return dict(value) if isinstance(value, dict) else {}
+
+
 def _response_text(data: dict, protocol: str) -> str:
     if protocol == "responses":
         if isinstance(data.get("output_text"), str) and data["output_text"].strip():
@@ -236,6 +250,7 @@ def _call_llm(system: str, user: str, operation_key: str | None = None) -> str:
                 }
                 if isinstance(max_tokens, int) and max_tokens > 0:
                     payload["max_tokens"] = max_tokens
+            payload.update(_request_body_overrides(provider_extra))
             request_headers.update(headers)
             req = urllib.request.Request(
                 base_url + endpoint_path, data=json.dumps(payload).encode(),
@@ -255,6 +270,134 @@ def _call_llm(system: str, user: str, operation_key: str | None = None) -> str:
             if index + 1 >= len(protocols) or (code is not None and code not in {400, 404, 405, 415, 422, 502, 503}):
                 raise
     raise last_error or RuntimeError("LLM request failed")
+
+
+def vision_available(operation_key: str = "drama_visual_qa") -> bool:
+    """Whether a separately routed multimodal judge is configured.
+
+    Keeping this distinct from prompt rewriting is intentional: a text-only
+    writer must never silently become the final visual-quality gate.
+    """
+    return llm_available(operation_key)
+
+
+def _image_data_url(path: str, max_edge: int = 768) -> str:
+    """Encode a compact visual-QA copy without changing the source asset.
+
+    A QA request may contain one candidate plus seven high-resolution reference
+    PNGs. Sending those originals as Base64 can exceed compatible API request
+    limits (DashScope returns HTTP 413).  A 768px JPEG is sufficient for the
+    identity, wardrobe and layout checks performed here, while the original
+    full-resolution image stays on disk for H3 generation.
+    """
+    try:
+        edge = max(256, min(2048, int(max_edge)))
+    except (TypeError, ValueError):
+        edge = 768
+    try:
+        result = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", path,
+             "-vf", f"scale={edge}:{edge}:force_original_aspect_ratio=decrease",
+             "-frames:v", "1", "-q:v", "5", "-f", "image2", "-vcodec", "mjpeg", "pipe:1"],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20,
+        )
+        if len(result.stdout) > 100:
+            payload = base64.b64encode(result.stdout).decode("ascii")
+            return f"data:image/jpeg;base64,{payload}"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    ext = os.path.splitext(path)[1].lower()
+    mime = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}.get(ext, "image/png")
+    with open(path, "rb") as handle:
+        payload = base64.b64encode(handle.read()).decode("ascii")
+    return f"data:{mime};base64,{payload}"
+
+
+def call_vision_json(system: str, user: str, image_paths: list[str],
+                     operation_key: str = "drama_visual_qa") -> dict:
+    """Call an OpenAI/Anthropic compatible vision model and require JSON output.
+
+    The three protocol payloads are deliberately built here rather than in the
+    drama pipeline, so the provider routing and fallback semantics remain the
+    same as the normal LLM client.
+    """
+    cfg = llm_config(operation_key)
+    if not (cfg.get("base_url") and cfg.get("api_key")):
+        raise RuntimeError("视觉质检模型未配置")
+    opts = ai_config.get(operation_key)
+    provider_extra = cfg.get("extra") or {}
+    timeout = _as_float(provider_extra.get("timeout", opts.get("timeout", 120)), 120)
+    max_images = max(1, int(opts.get("max_images", 8) or 8))
+    max_image_edge = opts.get("max_image_edge", 768)
+    paths = [path for path in image_paths if path and os.path.isfile(path)][:max_images]
+    if not paths:
+        raise ValueError("视觉质检没有可用图片")
+    images = [_image_data_url(path, max_image_edge) for path in paths]
+    headers = dict(opts.get("extra_headers") or {})
+    headers.update(provider_extra.get("headers") or {})
+    last_error = None
+    for index, protocol in enumerate(_llm_protocols(cfg, provider_extra)):
+        try:
+            default_path = {"responses": "/v1/responses", "openai": "/v1/chat/completions",
+                            "anthropic": "/v1/messages"}[protocol]
+            endpoint_path = str(provider_extra.get("endpoint_path") or default_path)
+            if not endpoint_path.startswith("/"):
+                endpoint_path = "/" + endpoint_path
+            base_url = cfg["base_url"].rstrip("/")
+            if base_url.endswith("/v1") and endpoint_path.startswith("/v1/"):
+                endpoint_path = endpoint_path[3:]
+            if protocol == "responses":
+                content = [{"type": "input_text", "text": user}]
+                content.extend({"type": "input_image", "image_url": image} for image in images)
+                payload = {"model": cfg["model"], "instructions": system,
+                           "input": [{"role": "user", "content": content}]}
+                request_headers = {"Content-Type": "application/json",
+                                   "Authorization": f"Bearer {cfg['api_key']}"}
+            elif protocol == "openai":
+                # DashScope's OpenAI-compatible VL examples place image blocks
+                # before the question.  Keeping that order also avoids an
+                # intermittent "no images provided" judgement on multi-image
+                # QA requests, despite valid Base64 image URLs.
+                content = [{"type": "image_url", "image_url": {"url": image}}
+                           for image in images]
+                content.append({"type": "text", "text": user})
+                payload = {"model": cfg["model"], "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": content},
+                ], "response_format": {"type": "json_object"}}
+                request_headers = {"Content-Type": "application/json",
+                                   "Authorization": f"Bearer {cfg['api_key']}"}
+            else:
+                content = [{"type": "text", "text": user}]
+                for image in images:
+                    header, encoded = image.split(",", 1)
+                    mime = header.split(";")[0].split(":", 1)[1]
+                    content.append({"type": "image", "source": {"type": "base64",
+                                    "media_type": mime, "data": encoded}})
+                payload = {"model": cfg["model"], "system": system,
+                           "messages": [{"role": "user", "content": content}]}
+                request_headers = {"Content-Type": "application/json", "x-api-key": cfg["api_key"],
+                                   "authorization": f"Bearer {cfg['api_key']}",
+                                   "anthropic-version": "2023-06-01"}
+            payload.update(_request_body_overrides(provider_extra))
+            request_headers.update(headers)
+            req = urllib.request.Request(base_url + endpoint_path,
+                                         data=json.dumps(payload).encode(), headers=request_headers)
+            with urllib.request.urlopen(req, timeout=timeout) as response:
+                data = json.loads(response.read())
+            text = _response_text(data, protocol)
+            parsed = json.loads(_clean_llm_output(text))
+            if not isinstance(parsed, dict):
+                raise ValueError("视觉质检模型未返回 JSON 对象")
+            return parsed
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError,
+                RuntimeError, ValueError, json.JSONDecodeError) as exc:
+            last_error = exc
+            code = getattr(exc, "code", None)
+            if index + 1 >= len(_llm_protocols(cfg, provider_extra)) or (
+                    code is not None and code not in {400, 404, 405, 415, 422, 502, 503}):
+                raise
+    raise last_error or RuntimeError("视觉质检请求失败")
 
 
 def _clean_llm_output(text: str) -> str:
@@ -329,13 +472,15 @@ REFERENCE FIDELITY — THE CARDINAL RULE OF Ref2VA (overrides expansion rule 2):
 
 def _system_for_mode(mode: str) -> str:
     skill_key = "r2v" if mode == "r2v" else "t2v"
-    if mode in ("t2v", "i2v", "l2v", "fl2v"):
+    if mode in ("t2v", "i2v", "i2v_ref", "l2v", "fl2v", "fl2v_ref"):
         guide = _read_skill("base-en.txt")
         mode_note = {
             "t2v": "This task is T2VA (pure text to video+audio). No keyframe instruction line; start directly with the three core fields (integrated_multimodal_description, overall_soundscape, non_diegetic_music).",
             "i2v": "This task is I2VA (first-frame image to video+audio). The user's reference image is <Picture 1>, the actual first frame at 0.00 seconds of [Shot 1]. Start with the I2VA instruction line from the guide, then the three core fields. Develop forward from the image; preserve the image's subjects, clothing, composition and scene.",
+            "i2v_ref": "This task is I2VA with identity references. <Picture 1> is the actual first frame at 0.00 seconds; the additional <Picture N> images are immutable identity references. Start with the I2VA instruction line, preserve the opening composition, and use the extra pictures only to keep identity, clothing and scene details consistent.",
             "l2v": "This task is L2VA (last-frame image to video+audio). The user's reference image is <Picture 1>, the actual final frame at the requested duration. Start with the L2VA alignment line from the guide, infer a plausible opening, and make the action and camera path converge exactly to the supplied last frame.",
             "fl2v": "This task is FL2VA (first + last frame to video+audio). Picture 1 is the opening frame, Picture 2 is the ending frame. Start with the FL2VA alignment instruction line from the guide (Picture 1 at 0.00s, Picture 2 at the final timestamp equal to the duration), then the three core fields. Prefer a single shot describing the continuous path between the frames.",
+            "fl2v_ref": "This task is FL2VA with identity references. <Picture 1> is the opening frame, <Picture 2> is the ending frame, and <Picture N> after those are immutable identity references. Start with the FL2VA alignment line, preserve both keyframes, and use the extra pictures only to maintain identity and scene continuity.",
         }[mode]
         builtin = ("You are the MiniMax H3 official prompt-writing skill. Rewrite the user's raw video idea into "
                    "a professional H3 prompt that strictly follows the official guide below.\n\n"
@@ -366,7 +511,7 @@ def _system_for_mode(mode: str) -> str:
         guide = studio_store.skill_guide(skill_key, guide)
         if skill_key == "r2v":
             base_bits = studio_store.skill_shared_guide(skill_key, base_bits)
-        if mode in ("t2v", "i2v", "l2v", "fl2v"):
+        if mode in ("t2v", "i2v", "i2v_ref", "l2v", "fl2v", "fl2v_ref"):
             builtin = ("You are the MiniMax H3 official prompt-writing skill. Rewrite the user's raw video idea into "
                        "a professional H3 prompt that strictly follows the official guide below.\n\n"
                        f"TASK MODE: {mode_note}\n{_COMMON_RULES}\n\n"
@@ -401,7 +546,8 @@ def _user_message(mode: str, user_prompt: str, duration: float,
     lines = [f"Requested video duration: {duration} seconds."]
     if ref_images or ref_videos or ref_audios:
         lines.append("Reference assets provided by the user (labels are fixed by connection order):")
-        for i, img in enumerate(ref_images, 1):
+        ref_start = 2 if mode == "i2v_ref" else 3 if mode == "fl2v_ref" else 1
+        for i, img in enumerate(ref_images, ref_start):
             note = f" — user note: {img['note']}" if img.get("note") else ""
             lines.append(f"- <Picture {i}>: image file \"{img['name']}\"{note}")
         video_audio_index = 0
@@ -435,7 +581,8 @@ def _skill_user_message(mode: str, user_prompt: str, duration: float,
                             ref_images, ref_videos, ref_audios, extra)
     skill_key = "r2v" if mode == "r2v" else "t2v"
     ref_lines = []
-    for i, img in enumerate(ref_images, 1):
+    ref_start = 2 if mode == "i2v_ref" else 3 if mode == "fl2v_ref" else 1
+    for i, img in enumerate(ref_images, ref_start):
         note = f" — user note: {img['note']}" if img.get("note") else ""
         ref_lines.append(f"- <Picture {i}>: image file \"{img['name']}\"{note}")
     video_audio_index = 0
@@ -510,19 +657,25 @@ def _fallback(mode: str, user_prompt: str, duration: float,
             "overall_soundscape:\nNatural ambient sound matching the scene continues throughout the video.\n\n"
             "non_diegetic_music:\nN/A")
     fields = f"integrated_multimodal_description: [Shot 1] {body}"
-    if mode == "i2v":
+    if mode in {"i2v", "i2v_ref"}:
         header = ("For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) "
                   "is fully referenced.\n\n")
         fields = (f"integrated_multimodal_description: [Shot 1] The scene opens exactly as shown in <Picture 1>, "
                   f"preserving its subjects, appearance, composition and location. {body}")
+        if mode == "i2v_ref" and ref_images:
+            fields += " Keep the subjects and environment consistent with the additional identity references " \
+                      + ", ".join(f"<Picture {i}>" for i in range(2, len(ref_images) + 2)) + "."
         return header + fields + ("\n\noverall_soundscape:\nNatural ambient sound matching the scene.\n\n"
                                   "non_diegetic_music:\nN/A")
-    if mode == "fl2v":
+    if mode in {"fl2v", "fl2v_ref"}:
         header = (f"How the reference pictures align with the target video — Picture 1 (from Shot 1) aligns with "
                   f"the 0.00-second mark of the target video; Picture 2 (from Shot 1) aligns with the "
                   f"{duration:.2f}-second mark of the target video.\n\n")
         fields = (f"integrated_multimodal_description: [Shot 1] Starting from the state established by Picture 1, "
                   f"{body} The shot ends exactly on the state established by Picture 2.")
+        if mode == "fl2v_ref" and ref_images:
+            fields += " Keep identity and environment consistent with the additional references " \
+                      + ", ".join(f"<Picture {i}>" for i in range(3, len(ref_images) + 3)) + "."
         return header + fields + ("\n\noverall_soundscape:\nNatural ambient sound matching the scene.\n\n"
                                   "non_diegetic_music:\nN/A")
     if mode == "l2v":
@@ -556,17 +709,21 @@ def enhance(mode: str, user_prompt: str, duration: float = 5.0,
         raise ValueError("prompt is empty")
 
     video_audio_count = sum(1 for item in ref_videos if item.get("use_audio"))
+    keyframe_first = mode in {"i2v", "i2v_ref", "fl2v", "fl2v_ref"}
+    keyframe_last = mode in {"l2v", "fl2v", "fl2v_ref"}
+    hybrid_refs = mode in {"i2v_ref", "fl2v_ref"}
     request_validation = validate_request(
         mode=mode, duration=duration,
-        first_frame=mode in {"i2v", "fl2v"}, last_frame=mode in {"l2v", "fl2v"},
-        ref_images=len(ref_images) if mode == "r2v" else 0,
+        first_frame=keyframe_first, last_frame=keyframe_last,
+        ref_images=len(ref_images) if mode == "r2v" or hybrid_refs else 0,
         ref_videos=len(ref_videos) if mode == "r2v" else 0,
         ref_audios=len(ref_audios) if mode == "r2v" else 0,
     )
     if not request_validation["valid"]:
         raise ValueError("；".join(item["message"] for item in request_validation["errors"]))
 
-    picture_count = len(ref_images) or ({"i2v": 1, "l2v": 1, "fl2v": 2}.get(mode, 0))
+    picture_count = (len(ref_images) + (1 if mode == "i2v_ref" else 2 if mode == "fl2v_ref" else 0)
+                     if hybrid_refs else len(ref_images) or ({"i2v": 1, "l2v": 1, "fl2v": 2}.get(mode, 0)))
 
     def result_for(text: str, engine: str, notes: str, **extra_result) -> dict:
         validation = validate_prompt(

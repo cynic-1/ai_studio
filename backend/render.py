@@ -36,6 +36,53 @@ def _run_ffmpeg(command: list[str], *, timeout: int = 1800) -> None:
         raise RuntimeError(f"ffmpeg 处理失败（退出码 {completed.returncode}）：{detail[-4000:]}")
 
 
+# Values an <option> with an unset ``:value`` can leave behind in a stored
+# timeline. Treated as "no selection" so an old project still renders instead of
+# silently dropping its music/subtitles or crashing on a missing asset.
+_EMPTY_SELECTIONS = {"", "null", "undefined", "None",
+                     "不使用背景音乐", "请选择 SRT"}
+
+
+def _asset_ref(section: dict | None) -> str | None:
+    ref = (section or {}).get("asset_id")
+    if ref is None:
+        return None
+    ref = str(ref)
+    return None if ref in _EMPTY_SELECTIONS else ref
+
+
+def _bounded(value, fallback: int | float, low: float, high: float) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    if not math.isfinite(number):
+        return fallback
+    return max(low, min(high, number))
+
+
+def _render_settings(project_config: dict, timeline_data: dict) -> dict:
+    """Resolve export/edit knobs from the project's config snapshot.
+
+    Precedence is per-project timeline data, then the project's config snapshot
+    (which ``create_project`` seeds from the effective user/system profile),
+    then the built-in defaults. Without this the settings page wrote values that
+    no renderer ever read.
+    """
+    timeline_cfg = project_config.get("timeline") or {}
+    export_cfg = project_config.get("export") or {}
+    subtitle_cfg = timeline_data.get("subtitle") or {}
+    export_cfg_data = timeline_data.get("export") or {}
+    return {
+        "transition": timeline_cfg.get("transition") or "cut",
+        "transition_seconds": _bounded(timeline_cfg.get("transition_seconds"), 0.35, 0.0, 2.0),
+        "crf": int(_bounded(export_cfg_data.get("crf", export_cfg.get("crf")), 18, 14, 30)),
+        "preview_height": int(_bounded(export_cfg.get("preview_height"), 360, 240, 720)),
+        "subtitle_enabled": bool(subtitle_cfg.get("enabled", timeline_cfg.get("subtitle_enabled", True))),
+        "subtitle_burn_in": bool(subtitle_cfg.get("burn_in", timeline_cfg.get("subtitle_burn_in", True))),
+    }
+
+
 def render_timeline(project_id: str, preview: bool = False, progress=None) -> dict:
     with session_scope() as session:
         project = session.get(StudioProject, project_id)
@@ -43,6 +90,7 @@ def render_timeline(project_id: str, preview: bool = False, progress=None) -> di
         if not project or not timeline:
             raise ValueError("项目或时间线不存在")
         data = loads(timeline.timeline_json, {})
+        settings = _render_settings(loads(project.config_json, {}), data)
         clips = data.get("clips") or []
         if not clips:
             raise ValueError("时间线上还没有镜头")
@@ -53,9 +101,14 @@ def render_timeline(project_id: str, preview: bool = False, progress=None) -> di
             if not asset:
                 raise ValueError("时间线包含已删除的素材")
             specs.append((clip, _safe_local_path(asset.file_uri)))
-        subtitle_asset = assets.get((data.get("subtitle") or {}).get("asset_id"))
-        subtitle_path = _safe_local_path(subtitle_asset.file_uri) if subtitle_asset and (data.get("subtitle") or {}).get("enabled") else None
-        bgm_asset = assets.get((data.get("bgm") or {}).get("asset_id"))
+        subtitle_asset = assets.get(_asset_ref(data.get("subtitle")))
+        if subtitle_asset is None and _asset_ref(data.get("subtitle")):
+            raise ValueError("时间线字幕指向的素材已不存在，请重新选择或清除字幕")
+        subtitle_path = (_safe_local_path(subtitle_asset.file_uri)
+                         if subtitle_asset and settings["subtitle_enabled"] else None)
+        bgm_asset = assets.get(_asset_ref(data.get("bgm")))
+        if bgm_asset is None and _asset_ref(data.get("bgm")):
+            raise ValueError("时间线背景音乐指向的素材已不存在，请重新选择或清除音乐")
         bgm_path = _safe_local_path(bgm_asset.file_uri) if bgm_asset else None
 
     out_dir = PROJECT_MEDIA_DIR / project_id / "exports"
@@ -81,20 +134,23 @@ def render_timeline(project_id: str, preview: bool = False, progress=None) -> di
                 gain = max(0.0, min(2.0, float(clip.get("gain", 1.0))))
             except (TypeError, ValueError):
                 gain = 1.0
-            transition = clip.get("transition", "cut")
+            transition = clip.get("transition") or settings["transition"]
             effective_duration = (end - start) if end is not None else None
+            fade = settings["transition_seconds"] or 0.25
             video_filter = []
             if preview:
-                video_filter.append("scale=-2:360")
-            if transition in ("fade", "black"):
-                video_filter.append("fade=t=in:st=0:d=0.25")
-                if effective_duration and effective_duration > 0.5:
-                    video_filter.append(f"fade=t=out:st={effective_duration - 0.25:.3f}:d=0.25")
+                video_filter.append(f"scale=-2:{settings['preview_height']}")
+            if transition in ("fade", "black") and fade > 0:
+                video_filter.append(f"fade=t=in:st=0:d={fade:.3f}")
+                if effective_duration and effective_duration > fade * 2:
+                    video_filter.append(
+                        f"fade=t=out:st={effective_duration - fade:.3f}:d={fade:.3f}")
             cmd = ["ffmpeg", "-y", "-loglevel", "error", "-ss", str(start), "-i", str(source)] + duration_args
             if video_filter:
                 cmd += ["-vf", ",".join(video_filter)]
             cmd += ["-af", f"volume={gain}", "-c:v", "libx264", "-preset", "veryfast" if preview else "medium",
-                    "-crf", "28" if preview else "18", "-c:a", "aac", "-movflags", "+faststart", str(target)]
+                    "-crf", "28" if preview else str(settings["crf"]),
+                    "-c:a", "aac", "-movflags", "+faststart", str(target)]
             _run_ffmpeg(cmd)
             normalized.append(target)
             if progress:
@@ -117,14 +173,14 @@ def render_timeline(project_id: str, preview: bool = False, progress=None) -> di
                           "-map", "0:v:0", "-map", "[aout]"]
         video_filters = []
         if preview:
-            video_filters.append("scale=-2:360")
-        if subtitle_path and (data.get("subtitle") or {}).get("burn_in", True):
+            video_filters.append(f"scale=-2:{settings['preview_height']}")
+        if subtitle_path and settings["subtitle_burn_in"]:
             escaped = str(subtitle_path).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
             video_filters.append(f"subtitles='{escaped}'")
         if video_filters:
             final_cmd += ["-vf", ",".join(video_filters)]
         final_cmd += ["-c:v", "libx264", "-preset", "veryfast" if preview else "medium",
-                      "-crf", "28" if preview else str((data.get("export") or {}).get("crf", 18)),
+                      "-crf", "28" if preview else str(settings["crf"]),
                       "-c:a", "aac", "-ar", "48000", "-movflags", "+faststart", "-shortest",
                       "-f", "mp4", str(temp_output)]
         _run_ffmpeg(final_cmd)
@@ -132,7 +188,11 @@ def render_timeline(project_id: str, preview: bool = False, progress=None) -> di
         shutil.rmtree(work_dir, ignore_errors=True)
         if progress:
             progress(total, total, "成片已写入项目")
-        return {"file_uri": str(output), "url": f"/api/v2/projects/{project_id}/exports/{output.name}",
-                "preview": preview, "subtitle_burned": bool(subtitle_path), "bgm_mixed": bool(bgm_path and has_audio)}
+        # The export filename is fixed, so a browser that reopens the page would
+        # otherwise replay its cached copy of the previous render.
+        return {"file_uri": str(output),
+                "url": f"/api/v2/projects/{project_id}/exports/{output.name}?v={int(output.stat().st_mtime)}",
+                "preview": preview, "settings": settings,
+                "subtitle_burned": bool(subtitle_path), "bgm_mixed": bool(bgm_path and has_audio)}
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)

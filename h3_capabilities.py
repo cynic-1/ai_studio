@@ -28,8 +28,10 @@ MAX_REF_FILES = 12
 MODES = {
     "t2v": {"official_name": "T2VA", "label": "文字生成", "requires": "text"},
     "i2v": {"official_name": "I2VA", "label": "首帧引导", "requires": "first_frame"},
+    "i2v_ref": {"official_name": "I2VA+Ref", "label": "首帧 + 身份参考", "requires": "first_frame_and_reference_images"},
     "l2v": {"official_name": "L2VA", "label": "尾帧收束", "requires": "last_frame"},
     "fl2v": {"official_name": "FL2VA", "label": "首尾帧控制", "requires": "first_and_last_frame"},
+    "fl2v_ref": {"official_name": "FL2VA+Ref", "label": "首尾帧 + 身份参考", "requires": "keyframes_and_reference_images"},
     "r2v": {"official_name": "Ref2VA", "label": "全能参考", "requires": "reference_visual"},
 }
 
@@ -52,9 +54,9 @@ def infer_mode(*, first_frame: bool = False, last_frame: bool = False,
                ref_images: int = 0, ref_videos: int = 0, ref_audios: int = 0) -> str:
     """Infer the official H3 mode without silently mixing incompatible inputs."""
     if first_frame and last_frame:
-        return "fl2v"
+        return "fl2v_ref" if ref_images else "fl2v"
     if first_frame:
-        return "i2v"
+        return "i2v_ref" if ref_images else "i2v"
     if last_frame:
         return "l2v"
     if ref_images or ref_videos or ref_audios:
@@ -105,6 +107,19 @@ def validate_request(*, mode: str, duration: float, first_frame: bool = False,
         if not has_visual_ref:
             errors.append(_issue(
                 "audio_only_reference", "全能参考不可只输入音频，请至少加入一张参考图或一个参考视频", "references"))
+    elif mode in {"i2v_ref", "fl2v_ref"}:
+        if ref_videos or ref_audios:
+            errors.append(_issue(
+                "hybrid_images_only", "I2V+参考模式目前只接受参考图片，不接受参考视频或参考音频", "references"))
+        if not ref_images:
+            errors.append(_issue(
+                "missing_reference_images", "I2V+参考模式至少需要一张身份参考图片", "references"))
+        requirements = {
+            "i2v_ref": (first_frame and not last_frame, "I2V+参考模式需要首帧且不能提供尾帧"),
+            "fl2v_ref": (first_frame and last_frame, "FL2V+参考模式必须同时提供首帧和尾帧"),
+        }
+        if mode in requirements and not requirements[mode][0]:
+            errors.append(_issue("mode_input_mismatch", requirements[mode][1], "mode"))
     else:
         if has_refs:
             errors.append(_issue(
@@ -158,9 +173,9 @@ def validate_prompt(prompt: str, *, mode: str, duration: float,
         errors.append(_issue("section_order", "H3 提示词段落顺序不符合官方规范", "prompt"))
 
     first_line = text.splitlines()[0].strip() if text else ""
-    if mode == "i2v" and not first_line.startswith("For the target video, at 0.00 seconds"):
+    if mode in {"i2v", "i2v_ref"} and not first_line.startswith("For the target video, at 0.00 seconds"):
         errors.append(_issue("missing_first_frame_alignment", "首帧提示词缺少 0.00 秒对齐声明", "prompt"))
-    if mode in {"fl2v", "l2v"}:
+    if mode in {"fl2v", "fl2v_ref", "l2v"}:
         if not first_line.startswith("How the reference pictures align with the target video"):
             errors.append(_issue("missing_keyframe_alignment", "关键帧提示词缺少首行对齐声明", "prompt"))
         duration_mark = f"{float(duration):.2f}-second mark"
@@ -224,7 +239,9 @@ def public_capabilities() -> dict[str, Any]:
         "reference_limits": {
             "max_images": MAX_REF_IMAGES, "max_videos": MAX_REF_VIDEOS,
             "max_audios": MAX_REF_AUDIOS, "max_files": MAX_REF_FILES,
-            "audio_only_allowed": False, "keyframes_and_references_mutually_exclusive": True,
+            "audio_only_allowed": False,
+            "keyframes_and_references_mutually_exclusive": False,
+            "hybrid_keyframe_reference_images": True,
         },
         "prompt_sections": {"base": list(BASE_SECTIONS), "reference": list(REFERENCE_SECTIONS)},
         "local_runtime_note": "当前 Studio 使用本地 ComfyUI 推理；官方云 API 刊例价不等于本地生成费用。",

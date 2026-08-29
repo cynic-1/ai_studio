@@ -37,8 +37,10 @@ VAE_AUDIO = "minimax_h3_audio_vae_fp32.safetensors"
 
 FPS = 24
 SAMPLER = "res_multistep"
-SCHEDULER = "beta"          # template note: beta/normal outperform simple for ref-heavy prompts
+SCHEDULER = "beta"
 DEFAULT_STEPS = 20
+CFG = 1.0
+TURBO_LORA = "minimax_h3_fl2v_lightx2v_turbo_4step_v1.0_768p_resized_avg_rank_31_bf16.safetensors"
 
 
 def _as_float(value, fallback: float) -> float:
@@ -69,6 +71,18 @@ def h3_config() -> dict:
 
 def default_steps() -> int:
     return _as_int(h3_config().get("default_steps", DEFAULT_STEPS), DEFAULT_STEPS)
+
+
+def default_width() -> int:
+    return _as_int(h3_config().get("default_width", 1152), 1152)
+
+
+def default_height() -> int:
+    return _as_int(h3_config().get("default_height", 640), 640)
+
+
+def default_duration() -> float:
+    return _as_float(h3_config().get("default_duration", 7.3), 7.3)
 
 
 def comfy_host() -> str:
@@ -247,25 +261,29 @@ def _common_tail(g: dict, sampler_node: str, vae_video: str, vae_audio: str,
     return g
 
 
-def _common_sampler(g: dict, unet_node: str, cond_node: str, seed: int, steps: int):
+def _common_sampler(g: dict, model_node: str, cond_node: str, seed: int, steps: int):
     cfg = h3_config()
+    cfg_value = _as_float(cfg.get("cfg", CFG), CFG)
+    if abs(cfg_value - 1.0) > 1e-6:
+        raise ValueError("当前 MiniMax H3 API 图使用 BasicGuider，只支持 CFG 1")
     g.update({
         "10": {"class_type": "RandomNoise", "inputs": {"noise_seed": int(seed)}},
         "11": {"class_type": "KSamplerSelect",
                "inputs": {"sampler_name": _as_str(cfg.get("sampler", SAMPLER), SAMPLER)}},
         "12": {"class_type": "BasicScheduler",
-               "inputs": {"model": [unet_node, 0],
+               "inputs": {"model": [model_node, 0],
                           "scheduler": _as_str(cfg.get("scheduler", SCHEDULER), SCHEDULER),
                           "steps": int(steps), "denoise": 1.0}},
         "13": {"class_type": "BasicGuider",
-               "inputs": {"model": [unet_node, 0], "conditioning": [cond_node, 0]}},
+               "inputs": {"model": [model_node, 0], "conditioning": [cond_node, 0]}},
         "14": {"class_type": "SamplerCustomAdvanced",
                "inputs": {"noise": ["10", 0], "guider": ["13", 0], "sampler": ["11", 0],
                           "sigmas": ["12", 0], "latent_image": [cond_node, 1]}},
     })
 
 
-def _common_loaders(g: dict, unet_name: str):
+def _common_loaders(g: dict, unet_name: str, *, apply_fl2va_lora: bool = True,
+                    apply_sol_attn: bool = True) -> str:
     cfg = h3_config()
     g.update({
         "1": {"class_type": "UNETLoader",
@@ -278,6 +296,36 @@ def _common_loaders(g: dict, unet_name: str):
         "4": {"class_type": "VAELoader",
               "inputs": {"vae_name": _as_str(cfg.get("audio_vae", VAE_AUDIO), VAE_AUDIO)}},
     })
+    model_node = "1"
+    if apply_fl2va_lora and bool(cfg.get("use_turbo_lora", False)):
+        lora_name = _as_str(cfg.get("fl2va_lora", TURBO_LORA), TURBO_LORA)
+        if lora_name:
+            g["7"] = {
+                "class_type": "LoraLoaderModelOnly",
+                "inputs": {
+                    "model": [model_node, 0],
+                    "lora_name": lora_name,
+                    "strength_model": _as_float(cfg.get("fl2va_lora_strength", 1.0), 1.0),
+                },
+            }
+            model_node = "7"
+    if apply_sol_attn and bool(cfg.get("use_sol_attn", False)):
+        g["8"] = {
+            "class_type": "SolAttnH3",
+            "inputs": {
+                "model": [model_node, 0],
+                "enabled": True,
+                "tau": _as_float(cfg.get("sol_attn_tau", 1.3), 1.3),
+                "thresh_type": _as_str(cfg.get("sol_attn_thresh_type", "diag"), "diag"),
+                "first_dense_steps": _as_float(cfg.get("sol_attn_first_dense_steps", 0.2), 0.2),
+                "first_dense_layers": _as_int(cfg.get("sol_attn_first_dense_layers", 2), 2),
+                "sink_mode": _as_str(cfg.get("sol_attn_sink_mode", "prefix"), "prefix"),
+                "correctness_gate": bool(cfg.get("sol_attn_correctness_gate", True)),
+                "strict": bool(cfg.get("sol_attn_strict", False)),
+            },
+        }
+        model_node = "8"
+    return model_node
 
 
 def build_t2v_graph(prompt: str, width: int, height: int, seconds: float,
@@ -288,7 +336,12 @@ def build_t2v_graph(prompt: str, width: int, height: int, seconds: float,
                     prefix: str = "video/MiniMax_H3_t2v") -> dict:
     """T2VA / I2VA / L2VA / FL2VA, all on the official FL2VA weights."""
     g: dict = {}
-    _common_loaders(g, _as_str(h3_config().get("fl2va_model", UNET_FL2VA), UNET_FL2VA))
+    model_node = _common_loaders(
+        g,
+        _as_str(h3_config().get("fl2va_model", UNET_FL2VA), UNET_FL2VA),
+        apply_fl2va_lora=bool(first_frame or last_frame),
+        apply_sol_attn=bool(first_frame or last_frame),
+    )
 
     inputs = {
         "clip": ["2", 0], "vae": ["3", 0], "prompt": prompt,
@@ -311,7 +364,7 @@ def build_t2v_graph(prompt: str, width: int, height: int, seconds: float,
         inputs[f"ref_images.ref_image_{i}"] = [nid, 0]
     g["20"] = {"class_type": "MiniMaxH3ImageToVideo", "inputs": inputs}
 
-    _common_sampler(g, "1", "20", seed, steps)
+    _common_sampler(g, model_node, "20", seed, steps)
     _common_tail(g, "14", "3", "4", prefix)
     return g
 
@@ -338,7 +391,11 @@ def build_r2v_graph(prompt: str, width: int, height: int, seconds: float, seed: 
         raise ValueError("；".join(item["message"] for item in contract["errors"]))
     g: dict = {}
     cfg = h3_config()
-    _common_loaders(g, _as_str(cfg.get("ref2va_model", UNET_REF2VA), UNET_REF2VA))
+    model_node = _common_loaders(
+        g, _as_str(cfg.get("ref2va_model", UNET_REF2VA), UNET_REF2VA),
+        apply_fl2va_lora=False,
+        apply_sol_attn=False,
+    )
     max_ref_images = min(MAX_REF_IMAGES, max(0, _as_int(cfg.get("max_ref_images", MAX_REF_IMAGES), MAX_REF_IMAGES)))
     max_ref_videos = min(MAX_REF_VIDEOS, max(0, _as_int(cfg.get("max_ref_videos", MAX_REF_VIDEOS), MAX_REF_VIDEOS)))
     max_ref_audios = min(MAX_REF_AUDIOS, max(0, _as_int(cfg.get("max_ref_audios", MAX_REF_AUDIOS), MAX_REF_AUDIOS)))
@@ -387,7 +444,7 @@ def build_r2v_graph(prompt: str, width: int, height: int, seconds: float, seed: 
 
     g["20"] = {"class_type": "MiniMaxH3ReferenceToVideo", "inputs": inputs}
 
-    _common_sampler(g, "1", "20", seed, steps)
+    _common_sampler(g, model_node, "20", seed, steps)
     _common_tail(g, "14", "3", "4", prefix)
     return g
 

@@ -232,7 +232,7 @@ OPERATIONS = [
             "clip_model": {
                 "type": "string",
                 "default": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
-                "help": "文本编码器模型文件名。",
+                "help": "文本编码器模型文件名；当前本地文件是 4-bit NVFP4/AWQ 版本的 Qwen3-VL-32B。",
             },
             "video_vae": {
                 "type": "string",
@@ -248,6 +248,20 @@ OPERATIONS = [
             "sampler": {"type": "string", "default": "res_multistep", "help": "ComfyUI 采样器名称。"},
             "scheduler": {"type": "string", "default": "beta", "help": "ComfyUI 调度器名称。"},
             "default_steps": {"type": "number", "default": 20, "help": "未显式传 steps 时使用的默认采样步数。"},
+            "default_width": {"type": "number", "default": 1152, "help": "未显式传宽度时的默认宽度。"},
+            "default_height": {"type": "number", "default": 640, "help": "未显式传高度时的默认高度。"},
+            "default_duration": {"type": "number", "default": 7.3, "help": "未显式传时长时的默认时长（秒）。"},
+            "use_turbo_lora": {"type": "bool", "default": False, "help": "I2V/FL2V 是否挂载 4-step LightX2V Turbo LoRA。"},
+            "fl2va_lora": {"type": "string", "default": "minimax_h3_fl2v_lightx2v_turbo_4step_v1.0_768p_resized_avg_rank_31_bf16.safetensors", "help": "I2V/FL2V 使用的 LightX2V Turbo LoRA，放在 ComfyUI/models/loras。"},
+            "fl2va_lora_strength": {"type": "number", "default": 1.0, "help": "FL2VA Turbo LoRA 强度。"},
+            "use_sol_attn": {"type": "bool", "default": False, "help": "I2V/FL2V 是否启用 Sol-Attn；节点不满足 GPU/内核条件时会按插件策略回退。"},
+            "sol_attn_tau": {"type": "number", "default": 1.3, "help": "Sol-Attn tau；分享配置使用 1.3。"},
+            "sol_attn_thresh_type": {"type": "string", "default": "diag", "help": "Sol-Attn 阈值模式。"},
+            "sol_attn_first_dense_steps": {"type": "number", "default": 0.2, "help": "Sol-Attn 前段保持 dense 的比例。"},
+            "sol_attn_first_dense_layers": {"type": "number", "default": 2, "help": "Sol-Attn 前 N 个 DiT block 保持 dense。"},
+            "sol_attn_sink_mode": {"type": "string", "default": "prefix", "help": "Sol-Attn exact sink 模式。"},
+            "sol_attn_correctness_gate": {"type": "bool", "default": True, "help": "Sol-Attn 是否运行一次 correctness gate。"},
+            "sol_attn_strict": {"type": "bool", "default": False, "help": "Sol-Attn 是否把所有 sparse decline 当作错误；日常生成建议关闭。"},
             "max_ref_images": {"type": "number", "default": 9, "help": "Ref2V 最多参考图数量。"},
             "max_ref_videos": {"type": "number", "default": 3, "help": "Ref2V 最多参考视频数量。"},
             "max_ref_audios": {"type": "number", "default": 3, "help": "Ref2V 最多独立参考音频数量。"},
@@ -277,6 +291,32 @@ OPERATIONS = [
                 },
                 "help": "不同动作复杂度的确定性估时。",
             },
+        },
+    },
+    {
+        "key": "drama_visual_qa",
+        "name": "漫剧：视觉一致性质检",
+        "group": "漫剧 LLM",
+        "description": "独立的多模态模型路由，用于审核人物、场景、首帧和成片抽帧。最终版必须配置支持图片输入的模型。",
+        "fields": {
+            "timeout": {"type": "number", "default": 120, "help": "单次视觉质检超时秒数。"},
+            "max_images": {"type": "number", "default": 8, "help": "每次质检最多发送的图片数量。"},
+            "max_image_edge": {"type": "number", "default": 768,
+                               "help": "发送给视觉质检模型前，图片最长边压缩到此像素值；不影响原始资产与成片。"},
+        },
+    },
+    {
+        "key": "drama_consistency",
+        "name": "漫剧：自动一致性控制",
+        "group": "漫剧流水线参数",
+        "description": "最终版的资产、首帧和成片自动质检门槛与重试预算。",
+        "fields": {
+            "strict_final": {"type": "bool", "default": True, "help": "最终版在视觉质检未通过时阻止继续生成。"},
+            "asset_attempts": {"type": "number", "default": 3, "help": "单项资产最多自动生成候选次数。"},
+            "anchor_attempts": {"type": "number", "default": 2, "help": "连续性首帧最多自动重建次数。"},
+            "shot_attempts": {"type": "number", "default": 2, "help": "单镜最终成片最多自动尝试次数。"},
+            "identity_threshold": {"type": "number", "default": 0.9, "help": "人物身份与服装最低分。"},
+            "scene_threshold": {"type": "number", "default": 0.85, "help": "场景与连续性最低分。"},
         },
     },
     {
@@ -319,7 +359,7 @@ OPERATIONS = [
 # keeps a running task pinned to the provider/model chosen at submission time.
 _ROUTABLE_OPERATIONS = {
     "prompt_rewrite", "drama_bible", "drama_shots", "zh_shot_improve",
-    "extension_director", "image_client",
+    "extension_director", "image_client", "drama_visual_qa",
 }
 for _operation in OPERATIONS:
     if _operation["key"] in _ROUTABLE_OPERATIONS:

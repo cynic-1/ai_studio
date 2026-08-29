@@ -34,6 +34,17 @@ TERMINAL = {"succeeded", "failed", "cancelled"}
 ACTIVE = {"preparing", "waiting_engine", "running", "postprocessing", "cancel_requested"}
 WORKER_ID = f"{socket.gethostname()}-{os.getpid()}-{secrets.token_hex(3)}"
 
+# Story analysis replaces the Bible and therefore must not run concurrently
+# with any operation that reads or writes the story pipeline.  Without this
+# dependency, an asset task can generate files from an intermediate Bible and
+# then have the slower analysis task overwrite the final Bible, leaving those
+# files orphaned and invisible to the UI.
+STORY_PIPELINE_OPERATIONS = {
+    "asset.generate", "shots.plan", "shots.anchors", "shots.generate",
+    "shot.prompt.adjust", "shot.regenerate", "shot.keyframe.generate",
+    "timeline.render", "story.consistency.audit", "story.consistency.repair",
+}
+
 # Map user-facing asset kinds from the v3 UI/API to the internal drama kinds.
 _ASSET_KIND_ALIASES = {
     "character": "char",
@@ -278,9 +289,30 @@ def claim_next(lease_seconds: int = 60) -> str | None:
     task_id = None
     try:
         conn.execute("BEGIN IMMEDIATE")
+        active_placeholders = ",".join("?" for _ in ACTIVE)
         row = conn.execute(
-            "SELECT id FROM studio_tasks WHERE status = ? ORDER BY created_at LIMIT 1",
-            ("queued",),
+            f"""
+            SELECT queued.id
+              FROM studio_tasks AS queued
+             WHERE queued.status = ?
+               AND NOT EXISTS (
+                   SELECT 1
+                     FROM studio_tasks AS active
+                    WHERE active.project_id = queued.project_id
+                      AND active.status IN ({active_placeholders})
+                      AND (
+                          (active.operation = 'story.analyze'
+                           AND queued.operation IN ({','.join('?' for _ in STORY_PIPELINE_OPERATIONS)}))
+                          OR
+                          (queued.operation = 'story.analyze'
+                           AND active.operation IN ({','.join('?' for _ in STORY_PIPELINE_OPERATIONS)}))
+                      )
+               )
+             ORDER BY queued.created_at
+             LIMIT 1
+            """,
+            ("queued", *sorted(ACTIVE), *sorted(STORY_PIPELINE_OPERATIONS),
+             *sorted(STORY_PIPELINE_OPERATIONS)),
         ).fetchone()
         if not row:
             conn.execute("ROLLBACK")
@@ -401,11 +433,17 @@ def _video_generate(task: StudioTask, inputs: dict) -> dict:
     seed = inputs.get("seed")
     seed = secrets.randbits(48) if seed in (None, "", "random") else int(seed)
     mode = inputs.get("mode", "t2v")
-    common = (inputs["prompt"], int(inputs.get("width", 1152)), int(inputs.get("height", 640)),
-              float(inputs.get("duration", 5)), seed, int(inputs.get("steps", 20)))
-    if mode in ("t2v", "i2v", "l2v", "fl2v"):
-        graph = cc.build_t2v_graph(*common, first_frame=inputs.get("first_frame"),
-                                   last_frame=inputs.get("last_frame"), prefix=f"video/H3Studio3_{task.id}")
+    common = (inputs["prompt"], int(inputs.get("width", cc.default_width())),
+              int(inputs.get("height", cc.default_height())),
+              float(inputs.get("duration", cc.default_duration())), seed,
+              int(inputs.get("steps", cc.default_steps())))
+    if mode in ("t2v", "i2v", "i2v_ref", "l2v", "fl2v", "fl2v_ref"):
+        graph = cc.build_t2v_graph(
+            *common,
+            first_frame=inputs.get("first_frame"),
+            last_frame=inputs.get("last_frame"),
+            reference_images=inputs.get("ref_images"),
+            prefix=f"video/H3Studio3_{task.id}")
     else:
         graph = cc.build_r2v_graph(*common, ref_images=inputs.get("ref_images"),
                                    ref_videos=inputs.get("ref_videos"),
@@ -459,7 +497,7 @@ def _story_analyze(task: StudioTask, project: StudioProject, inputs: dict) -> di
     if not legacy_id:
         meta = dr.create_project(
             project.name, style_preset, style_string,
-            inputs.get("resolution", [864, 480]), inputs.get("steps", 15),
+            inputs.get("resolution", [1152, 640]), inputs.get("steps", cc.default_steps()),
             inputs.get("speech_cps", 3.2), user_id=task.owner_id,
             content_mode=content_mode,
         )
@@ -468,6 +506,7 @@ def _story_analyze(task: StudioTask, project: StudioProject, inputs: dict) -> di
         dr.update_project_preferences(
             legacy_id, style_preset, style_string, content_mode,
             resolution=inputs.get("resolution"),
+            steps=inputs.get("steps"),
         )
     with session_scope() as session:
         current = session.get(StudioProject, project.id)
@@ -477,7 +516,8 @@ def _story_analyze(task: StudioTask, project: StudioProject, inputs: dict) -> di
             "style_preset": style_preset,
             "style_string": style_string,
             "content_mode": content_mode,
-            "default_resolution": "x".join(str(x) for x in inputs.get("resolution", [864, 480])),
+            "default_resolution": "x".join(str(x) for x in inputs.get("resolution", [1152, 640])),
+            "default_steps": int(inputs.get("steps", cc.default_steps())),
         })
         current.legacy_type, current.legacy_id = "drama", legacy_id
         current.config_json = dumps(config)
@@ -500,14 +540,114 @@ def _shots_plan(task: StudioTask, project: StudioProject, _inputs: dict) -> dict
     return {"shots": out["shots"], "audit": out["audit"]}
 
 
+def _ensure_story_anchors(task: StudioTask, legacy_id: str,
+                          shot_ids: list[str] | None = None) -> dict:
+    """Generate missing story first-frame anchors before any H3 video work."""
+    shots = sorted(dr._load_shots(legacy_id), key=lambda item: item.get("index", 0))
+    wanted_ids = set(shot_ids or [])
+    wanted = [shot for shot in shots if not wanted_ids or shot.get("id") in wanted_ids]
+    if not wanted:
+        raise ValueError("没有可生成首帧的分镜")
+    missing = [shot for shot in wanted
+               if not ((shot.get("anchor_keyframe") or {}).get("local") and
+                       (shot.get("anchor_keyframe") or {}).get("status", "ready") == "ready" and
+                       ((shot.get("anchor_keyframe") or {}).get("qa") or {}).get("status") == "passed")]
+    if not missing:
+        return {"generated": 0, "reused": len(wanted), "total": len(wanted)}
+    _update(task.id, stage="anchor_keyframe",
+            message=f"正在为 {len(missing)} 个分镜生成首帧锚点")
+    generated = 0
+    for index, shot in enumerate(missing, 1):
+        if _cancel_requested(task.id):
+            raise InterruptedError("首帧锚点生成已停止")
+        _update(task.id, current=index, total=len(missing),
+                message=f"正在生成首帧锚点：{index}/{len(missing)}")
+        dr.generate_shot_anchor_keyframe(legacy_id, shot["id"], force=False)
+        generated += 1
+    return {"generated": generated, "reused": len(wanted) - generated,
+            "total": len(wanted)}
+
+
+def _shots_anchors(task: StudioTask, project: StudioProject, inputs: dict) -> dict:
+    if not project.legacy_id:
+        raise ValueError("请先完成分镜规划")
+    shot_ids = inputs.get("shot_ids") or None
+    if inputs.get("force"):
+        shots = dr._load_shots(project.legacy_id)
+        wanted_ids = set(shot_ids or [])
+        for shot in shots:
+            if not wanted_ids or shot.get("id") in wanted_ids:
+                shot["anchor_keyframe"] = None
+        dr._save_shots(project.legacy_id, shots)
+    return _ensure_story_anchors(task, project.legacy_id, shot_ids)
+
+
+def _repair_story_consistency(task: StudioTask, project: StudioProject) -> dict:
+    """Repair stale contracts automatically before a strict final render."""
+    if not project.legacy_id:
+        raise ValueError("请先完成故事解析")
+    if not pe.vision_available("drama_visual_qa"):
+        raise ValueError("最终版一致性质检模型未配置：请为 drama_visual_qa 配置支持图片输入的模型")
+    _update(task.id, status="running", stage="consistency_audit",
+            message="正在审计 Bible、资产和镜头连续性依赖")
+    audit = dr.consistency_audit(project.legacy_id, apply=True)
+    stale_ids = list(audit.get("stale_shot_ids") or [])
+    if audit.get("stale_assets"):
+        _update(task.id, stage="consistency_asset_repair",
+                message=f"正在自动重建 {len(audit['stale_assets'])} 个失效视觉资产")
+        job = dr.generate_all_assets(project.legacy_id, ["char", "loc", "prop"], force=False,
+                                     runtime_snapshot=ai_config.runtime_overrides())
+        job_id = job.get("job_id")
+        while True:
+            status = dr.asset_batch_status(job_id)
+            _update(task.id, current=status.get("done", 0), total=status.get("total", 0),
+                    message=status.get("message") or "正在自动修复视觉资产")
+            if status.get("status") == "done":
+                break
+            if status.get("status") == "error":
+                raise RuntimeError(status.get("error") or "自动资产修复失败")
+            if _cancel_requested(task.id):
+                dr.cancel_asset_batch(job_id)
+                raise InterruptedError("已停止自动一致性修复")
+            time.sleep(2)
+        audit = dr.consistency_audit(project.legacy_id, apply=True)
+    if audit.get("stale_assets"):
+        raise RuntimeError("仍有未通过视觉质检的资产，已停止最终生成")
+    if stale_ids:
+        dr.reset_shots(project.legacy_id, stale_ids)
+    return {**audit, "reset_shot_ids": stale_ids}
+
+
 def _shots_generate(task: StudioTask, project: StudioProject, inputs: dict) -> dict:
     if not project.legacy_id:
         raise ValueError("项目还没有可生成的分镜")
     shot_ids = inputs.get("shot_ids") or None
     quality = inputs.get("quality", "final") if inputs.get("quality") in ("draft", "final") else "final"
+    repair = _repair_story_consistency(task, project) if quality == "final" else None
     if inputs.get("force"):
         dr.reset_shots(project.legacy_id, shot_ids)
-    preflight = dr.preflight_shots(project.legacy_id, shot_ids)
+    preflight = dr.preflight_shots(project.legacy_id, shot_ids, quality=quality)
+    # Final anchors are intentionally deferred to the sequential runner. Shot N
+    # must see the *accepted* tail of shot N-1; prebuilding every anchor before
+    # any video exists would recreate the independent-cut failure mode.
+    anchor_result = {"deferred": quality == "final", "generated": 0,
+                     "message": "正式版在上一镜通过质检后即时构建过桥首帧"}
+    if quality == "draft":
+        anchor_result = _ensure_story_anchors(task, project.legacy_id, shot_ids)
+    if not shot_ids and not inputs.get("force"):
+        current_shots = dr._load_shots(project.legacy_id)
+        if current_shots and all(
+            shot.get("status") == "done" and
+            (shot.get("quality_stage") or "final") == quality
+            for shot in current_shots
+        ):
+            stage_label = "低清调试版" if quality == "draft" else "高清正式版"
+            _update(task.id, stage="complete",
+                    message=f"所有镜头已经是{stage_label}，未重复提交生成")
+            return {"done": len(current_shots), "total": len(current_shots),
+                    "quality": quality, "skipped": True,
+                    "message": f"所有镜头已经是{stage_label}，未重复提交生成",
+                    "preflight": preflight, "repair": repair}
     message = "正在快速生成低清调试版" if quality == "draft" else "正在生成高清正式版"
     _update(task.id, status="running", stage="shot_generation", message=message)
     dr.RUNNER.start(project.legacy_id, shot_ids, quality=quality)
@@ -526,7 +666,7 @@ def _shots_generate(task: StudioTask, project: StudioProject, inputs: dict) -> d
         if not wanted:
             break
         done = sum(s.get("status") == "done" for s in wanted)
-        failed = [s for s in wanted if s.get("status") == "error"]
+        failed = [s for s in wanted if s.get("status") in {"error", "blocked"}]
         stage_label = "低清调试版" if quality == "draft" else "高清正式版"
         _update(task.id, current=done, total=len(wanted),
                 message=f"正在生成{stage_label}：已完成 {done}/{len(wanted)}")
@@ -551,7 +691,8 @@ def _shots_generate(task: StudioTask, project: StudioProject, inputs: dict) -> d
             all_shots = dr._load_shots(project.legacy_id)
             synced = _sync_drama_timeline(task, project, all_shots)
             return {"done": done, "total": len(wanted), "quality": quality,
-                    "preflight": preflight,
+                    "preflight": preflight, "repair": repair,
+                    "anchors": anchor_result,
                     "timeline": synced, "invalidated_shots": invalidated}
         time.sleep(3)
     else:
@@ -774,7 +915,7 @@ def _apply_story_content_mode(project: StudioProject, operations: dict,
     if mode not in ("normal", "adult"):
         mode = "normal"
     for operation_key in ("prompt_rewrite", "drama_bible", "drama_shots",
-                          "zh_shot_improve", "image_client"):
+                          "zh_shot_improve", "image_client", "drama_visual_qa"):
         route = operations.get(operation_key)
         if isinstance(route, dict):
             route["content_mode"] = mode
@@ -804,7 +945,7 @@ def execute(task_id: str) -> None:
             _update(task.id, status="running", stage="prompt_optimization", message="AI 正在把创意整理为 H3 可执行镜头描述")
             result = pe.enhance(
                 mode=inputs.get("mode", "t2v"), user_prompt=inputs["prompt"],
-                duration=float(inputs.get("duration", 5)), ref_images=inputs.get("ref_images", []),
+                duration=float(inputs.get("duration", cc.default_duration())), ref_images=inputs.get("ref_images", []),
                 ref_videos=inputs.get("ref_videos", []), ref_audios=inputs.get("ref_audios", []),
                 extra="", use_llm=True,
             )
@@ -814,8 +955,18 @@ def execute(task_id: str) -> None:
             result = _story_analyze(task, project, inputs)
         elif task.operation == "shots.plan":
             result = _shots_plan(task, project, inputs)
+        elif task.operation == "shots.anchors":
+            result = _shots_anchors(task, project, inputs)
         elif task.operation == "shots.generate":
             result = _shots_generate(task, project, inputs)
+        elif task.operation == "story.consistency.audit":
+            if not project.legacy_id:
+                raise ValueError("请先完成故事解析")
+            _update(task.id, status="running", stage="consistency_audit",
+                    message="正在审计故事一致性依赖")
+            result = dr.consistency_audit(project.legacy_id, apply=True)
+        elif task.operation == "story.consistency.repair":
+            result = _repair_story_consistency(task, project)
         elif task.operation == "shot.prompt.adjust":
             if not project.legacy_id:
                 raise ValueError("项目还没有可调整的分镜")

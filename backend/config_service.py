@@ -14,7 +14,7 @@ CREATIVE_DEFAULTS: dict[str, Any] = {
     "creative": {
         "default_aspect": "16:9",
         "default_resolution": "1152x640",
-        "default_duration": 5,
+        "default_duration": 7.3,
         "default_style": "cinematic",
         "auto_optimize_prompt": True,
         "story_confirmation_gates": True,
@@ -51,6 +51,31 @@ def _merge(base: dict, override: dict) -> dict:
         else:
             result[key] = copy.deepcopy(value)
     return result
+
+
+def _drop_path(config: dict, dotted: str) -> bool:
+    """Delete one dotted path from ``config``. Returns True when it existed."""
+    parts = [part for part in str(dotted or "").split(".") if part]
+    if not parts or len(parts) > 8:
+        raise ValueError(f"非法的配置路径：{dotted!r}")
+    node = config
+    for part in parts[:-1]:
+        if not isinstance(node, dict) or not isinstance(node.get(part), dict):
+            return False
+        node = node[part]
+    if not isinstance(node, dict) or parts[-1] not in node:
+        return False
+    del node[parts[-1]]
+    # Collapse containers the user no longer overrides at all.
+    for index in range(len(parts) - 1, 0, -1):
+        parent = config
+        for part in parts[:index - 1]:
+            parent = parent[part]
+        if not parent[parts[index - 1]]:
+            del parent[parts[index - 1]]
+        else:
+            break
+    return True
 
 
 def schema() -> dict:
@@ -100,10 +125,23 @@ def schema() -> dict:
     }
 
 
+def _leaf_paths(config: dict, prefix: str = "") -> list[str]:
+    """Dotted paths of every leaf a profile actually sets."""
+    paths: list[str] = []
+    for key, value in (config or {}).items():
+        path = f"{prefix}{key}"
+        if isinstance(value, dict) and value:
+            paths.extend(_leaf_paths(value, f"{path}."))
+        else:
+            paths.append(path)
+    return paths
+
+
 def effective(user: dict, project_id: str | None = None, task_override: dict | None = None) -> dict:
     config = copy.deepcopy(CREATIVE_DEFAULTS)
     config["operations"] = {op["key"]: ai_config.get(op["key"], user) for op in ai_config.OPERATIONS}
     sources = {"builtin": True}
+    overrides: list[str] = []
     with session_scope() as session:
         profiles = list(session.scalars(select(StudioConfigProfile).where(
             (StudioConfigProfile.scope == "system") | (StudioConfigProfile.owner_id == user.get("id"))
@@ -117,8 +155,13 @@ def effective(user: dict, project_id: str | None = None, task_override: dict | N
                 preset_id = loads(project.config_json, {}).get("preset_id") if project else None
                 if preset_id != profile.id:
                     continue
-            config = _merge(config, loads(profile.config_json, {}))
+            profile_config = loads(profile.config_json, {})
+            config = _merge(config, profile_config)
             sources[profile.scope] = profile.id
+            # ``sources.user`` only says a row exists — it may be empty. The UI
+            # needs the precise per-field list to know what it can give back.
+            if profile.scope == "user":
+                overrides = _leaf_paths(profile_config)
         if project_id:
             project = session.get(StudioProject, project_id)
             if project:
@@ -127,7 +170,7 @@ def effective(user: dict, project_id: str | None = None, task_override: dict | N
     if task_override:
         config = _merge(config, task_override)
         sources["task"] = True
-    return {"config": config, "sources": sources}
+    return {"config": config, "sources": sources, "overrides": overrides}
 
 
 def save_profile(user: dict, payload) -> dict:
@@ -152,18 +195,25 @@ def save_profile(user: dict, payload) -> dict:
                 project_id=payload.project_id, name=payload.name, config_json="{}",
             )
             session.add(profile)
-        profile.config_json = dumps(payload.config)
+        stored = loads(profile.config_json, {})
+        merged = _merge(stored, payload.config) if payload.merge else copy.deepcopy(payload.config)
+        removed = [_drop_path(merged, path) for path in (payload.unset or [])]
+        profile.config_json = dumps(merged)
         profile.version = int(profile.version or 0) + 1
         profile.updated_at = now()
         session.flush()
+        final_config = loads(profile.config_json, {})
         result = {"id": profile.id, "name": profile.name, "scope": profile.scope,
                   "project_id": profile.project_id, "version": profile.version,
-                  "config": loads(profile.config_json, {})}
+                  "config": final_config, "removed": removed.count(True)}
     # Keep the proven legacy adapters and the new schema-driven UI on one
     # source of truth while the domain algorithms are migrated incrementally.
+    # Read from the freshly stored profile (not the request) so a partial
+    # ``merge=True`` patch cannot shrink a legacy operation override down to the
+    # keys that happened to change in this request.
     if payload.scope in ("system", "user"):
         scope = "global" if payload.scope == "system" else "user"
-        for operation_key, operation_config in (payload.config.get("operations") or {}).items():
+        for operation_key, operation_config in (final_config.get("operations") or {}).items():
             if operation_key in {item["key"] for item in ai_config.OPERATIONS}:
                 ai_config.save(operation_key, operation_config, user, scope)
     return result

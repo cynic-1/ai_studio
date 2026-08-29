@@ -56,7 +56,17 @@ API 默认只监听 `127.0.0.1:8190`。如需局域网访问，安装服务时�
 内置安全值 < 系统 < 用户 < 预设 < 项目 < 单次任务
 ```
 
-配置中心由 `/api/v2/config/schema` 驱动。普通创作者使用中文表单；高级运行参数仍受类型与范围校验。任务提交时保存完整配置快照，因此修改默认值不会改变运行中或历史任务。
+配置中心由 `/api/v2/config/schema` 驱动。普通创作者使用中文表单；高级运行参数仍受类型与范围校验。
+
+- **保存的是补丁，不是整棵树**：设置页只提交真正改过的叶子，并用 `PUT /api/v2/config/profiles` 的
+  `merge: true` 做深合并；`GET /api/v2/config/effective` 返回的 `overrides`（叶子路径列表）精确告诉界面哪些键真的被个人覆盖——`sources.user` 只表示存在 profile 行，清空后它依然为真，不能用来判断「这个字段能不能恢复默认」。
+- **单个字段可撤销**：`null` 在这套配置里是合法值（例如 `provider_id: null` = 用当前启用的
+  Provider），因此撤销走显式通道 `ConfigProfilePut.unset: ["export.crf", ...]`，后端删除该路径并
+  折叠空父节点；界面只在存在个人覆盖时显示"恢复默认"。
+- **快照语义**：项目与任务的配置在创建时冻结，修改系统/用户默认值不会改变已有项目或历史任务
+  （可复现性优先）。要老项目重新采用当前全局默认，必须显式调用
+  `POST /api/v2/projects/{id}/config/revert-defaults`；该端点故意在写事务外解析 `effective(user)`
+  且不带 `project_id`，否则项目会把自己的过期快照喂回去。
 
 认证、所有权、路径限制、任务状态机以及 H3 硬性训练范围不是可配置项。Provider 密钥不会经列表接口返回。
 
@@ -103,5 +113,10 @@ systemctl --user start h3-studio-legacy.service
 - `POST /api/v2/tasks/{id}/cancel|retry`：明确取消与重试；
 - `GET /api/v2/config/schema|effective`：表单定义与实际配置；
 - `/docs`：FastAPI 自动生成的完整 OpenAPI 文档。
+
+`GET /api/v2/projects/{id}` 对 `kind === 'story'` 的项目有第三态：读不到 legacy 工作区时返回
+`story_error` 而不是空 `story`——坏掉的 `bible.json` 与"项目还没有内容"在界面上绝不混同，
+`drama.get_project()` 会区分"文件不存在"与"文件读不出"。素材与导出地址带
+`?v=<文件 mtime_ns>` 作为缓存版本，镜头被重新生成后浏览器不会继续播旧片。
 
 写接口使用 HttpOnly 会话 Cookie 与 double-submit CSRF。旧 Bearer Token 客户端在迁移期仍可使用 v2 API。

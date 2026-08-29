@@ -182,6 +182,12 @@ def generate_image(prompt: str, out_path: str, size: str | None = None,
                 detail = e.read().decode("utf-8", "replace")[:300]
             except Exception:
                 pass
+            if e.code == 403 and any(marker in detail.lower()
+                                     for marker in ("quota", "balance", "insufficient")):
+                raise RuntimeError(
+                    "图像 Provider 额度不足，请充值或切换图像 Provider；本次没有覆盖旧图片。"
+                    f" Provider 返回：{detail[:220]}"
+                ) from e
             last_err = RuntimeError(f"image API HTTP {e.code}: {detail or e.reason}")
             if e.code in TRANSIENT_HTTP and attempt < retries:
                 time.sleep(min(30, 2 ** attempt * 3))

@@ -29,9 +29,14 @@ import ai_config
 import comfyui_client as cc
 import drama_llm as dllm
 import image_gen as ig
+import prompt_enhancer as pe
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-PROJECTS = os.path.join(BASE, "projects")
+# Overridable for the same reason H3_DB_PATH and H3_PROJECT_MEDIA_DIR already
+# are: the e2e suite must run against a throwaway workspace instead of writing
+# into the real projects/ directory. ``mock.patch.object(drama, "PROJECTS", tmp)``
+# in the unit tests keeps working, because the default is still this constant.
+PROJECTS = os.environ.get("H3_PROJECTS_DIR") or os.path.join(BASE, "projects")
 
 MAX_REFS = 9          # ref2va autogrow cap
 MIN_SHOT_SECONDS = 4.0
@@ -50,6 +55,248 @@ FONT_CANDIDATES = [
     "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
     "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
 ]
+CONSISTENCY_SCHEMA_VERSION = 2
+
+
+def _consistency_config() -> dict:
+    try:
+        return ai_config.get("drama_consistency")
+    except Exception:
+        return {}
+
+
+def _consistency_number(key: str, default: float) -> float:
+    try:
+        return float(_consistency_config().get(key, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def _consistency_attempts(key: str, default: int) -> int:
+    try:
+        return max(1, int(_consistency_config().get(key, default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _strict_final_consistency() -> bool:
+    return bool(_consistency_config().get("strict_final", True))
+
+
+def _stable_hash(value: object) -> str:
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
+                                     separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _file_sha256(path: str) -> str | None:
+    try:
+        digest = hashlib.sha256()
+        with open(path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return None
+
+
+def _entity_contract(bible: dict, kind: str, entry: dict) -> dict:
+    """The only visual facts an asset is allowed to represent."""
+    style = (bible.get("style") or {}).get("header", "")
+    if kind == "character":
+        fields = {"appearance": entry.get("appearance", ""),
+                  "outfit": entry.get("outfit", "")}
+    elif kind == "location":
+        # cast_positions intentionally does not belong to an empty background.
+        fields = {"description": entry.get("description", ""),
+                  "grade": entry.get("grade", "")}
+    else:
+        fields = {"description": entry.get("description", "")}
+    return {"schema_version": CONSISTENCY_SCHEMA_VERSION, "kind": kind,
+            "style": style, "fields": fields}
+
+
+def _entity_contract_hash(bible: dict, kind: str, entry: dict) -> str:
+    return _stable_hash(_entity_contract(bible, kind, entry))
+
+
+def _ensure_bible_contracts(bible: dict) -> bool:
+    """Version visual contracts and mark legacy/mismatched active assets stale.
+
+    No file is removed. A stale asset remains in its version history, but cannot
+    silently become a reference for a later render.
+    """
+    changed = False
+    group_specs = (("characters", "character"), ("locations", "location"),
+                   ("props", "prop"))
+    root = {"style": (bible.get("style") or {}).get("header", ""), "entities": []}
+    for group, kind in group_specs:
+        for entry in bible.get(group, []) or []:
+            contract = _entity_contract(bible, kind, entry)
+            spec_hash = _stable_hash(contract)
+            root["entities"].append({"kind": kind, "id": entry.get("id"),
+                                     "spec_hash": spec_hash})
+            consistency = entry.get("_consistency") or {}
+            if consistency.get("spec_hash") != spec_hash:
+                entry["_consistency"] = {"schema_version": CONSISTENCY_SCHEMA_VERSION,
+                                         "spec_hash": spec_hash, "contract": contract}
+                changed = True
+            asset = entry.get("asset") or {}
+            if asset.get("file") or asset.get("local"):
+                if asset.get("spec_hash") != spec_hash:
+                    asset["qa"] = {**(asset.get("qa") or {}), "status": "stale",
+                                   "reason": "Bible visual contract changed or legacy asset is unverified"}
+                    asset["status"] = "stale"
+                    entry["asset"] = asset
+                    changed = True
+    root_hash = _stable_hash(root)
+    previous = bible.get("consistency") or {}
+    if previous.get("contract_hash") != root_hash or previous.get("schema_version") != CONSISTENCY_SCHEMA_VERSION:
+        bible["consistency"] = {
+            "schema_version": CONSISTENCY_SCHEMA_VERSION,
+            "contract_hash": root_hash,
+            "revision": int(previous.get("revision") or 0) + 1,
+            "updated_at": time.time(),
+        }
+        changed = True
+    return changed
+
+
+def _asset_ready_for_contract(entry: dict, spec_hash: str | None = None) -> bool:
+    asset = entry.get("asset") or {}
+    wanted = spec_hash or (entry.get("_consistency") or {}).get("spec_hash")
+    qa = asset.get("qa") or {}
+    return bool(asset.get("file") and asset.get("spec_hash") == wanted and
+                qa.get("status") == "passed")
+
+
+def _qa_result(raw: dict | None, *, scope: str) -> dict:
+    """Normalize a model judgment into a durable, fail-closed QA record."""
+    raw = raw if isinstance(raw, dict) else {}
+    metrics = raw.get("metrics") if isinstance(raw.get("metrics"), dict) else {}
+    def score(name: str, fallback: float = 0.0) -> float:
+        try:
+            return max(0.0, min(1.0, float(metrics.get(name, raw.get(name, fallback)))))
+        except (TypeError, ValueError):
+            return fallback
+    critical = raw.get("critical_violations") or raw.get("violations") or []
+    if not isinstance(critical, list):
+        critical = [str(critical)]
+    identity = score("identity", 1.0 if scope == "location" else 0.0)
+    wardrobe = score("wardrobe", 1.0 if scope != "character" else 0.0)
+    scene = score("scene", 1.0 if scope != "location" else 0.0)
+    continuity = score("continuity", 1.0 if scope in ("character", "prop") else 0.0)
+    threshold_identity = _consistency_number("identity_threshold", 0.90)
+    threshold_scene = _consistency_number("scene_threshold", 0.85)
+    decision = str(raw.get("decision") or raw.get("status") or "").lower()
+    passed = decision in {"pass", "passed", "approve", "approved"}
+    if scope == "character":
+        passed = passed and identity >= threshold_identity and wardrobe >= threshold_identity
+    elif scope == "location":
+        passed = passed and scene >= threshold_scene
+    elif scope in {"anchor", "video"}:
+        passed = passed and identity >= threshold_identity and wardrobe >= threshold_identity and \
+            scene >= threshold_scene and continuity >= threshold_scene
+    else:
+        passed = passed and identity >= threshold_identity
+    passed = passed and not critical
+    return {
+        "status": "passed" if passed else "failed", "scope": scope,
+        "metrics": {"identity": identity, "wardrobe": wardrobe, "scene": scene,
+                    "continuity": continuity},
+        "critical_violations": [str(item) for item in critical],
+        "repair_directives": [str(item) for item in (raw.get("repair_directives") or [])],
+        "raw": raw, "checked_at": time.time(),
+    }
+
+
+def _visual_qa(scope: str, contract: dict, candidate_path: str,
+               reference_paths: list[str | dict] | None = None) -> dict:
+    """Judge a candidate against canonical facts; missing judge fails closed."""
+    if not pe.vision_available("drama_visual_qa"):
+        return {"status": "unavailable", "scope": scope,
+                "critical_violations": ["drama_visual_qa_not_configured"],
+                "checked_at": time.time()}
+    # A Production Bible asset is a *typed* reference, not a second version of
+    # the shot.  Keeping the role here prevents a vision judge from rejecting a
+    # cinematic frame simply because a character sheet has a gray backdrop.
+    refs = []
+    for item in reference_paths or []:
+        if isinstance(item, dict):
+            path = item.get("path") or item.get("file")
+            role = str(item.get("role") or "reference")
+            target_id = str(item.get("target_id") or "")
+        else:
+            path, role, target_id = item, "reference", ""
+        if path and os.path.isfile(path):
+            refs.append({"path": path, "role": role, "target_id": target_id})
+    images = [candidate_path, *[ref["path"] for ref in refs]]
+    system = (
+        "You are a strict visual continuity inspector. Return JSON only with keys: "
+        "decision (pass|fail), metrics (identity, wardrobe, scene, continuity each 0..1), "
+        "critical_violations (array), repair_directives (array). Picture 1 is the candidate. "
+        "Read the typed reference manifest in the user message before judging. A character "
+        "sheet is only evidence of identity, face, hair and required wardrobe; never compare "
+        "its studio backdrop, pose, crop, lighting or composition to the candidate. A location "
+        "reference is only evidence of persistent architecture/materials/props; camera angle, "
+        "crop, lighting and actor presence may differ. A prop reference is only evidence of "
+        "the prop's recognizable design. Only previous_tail or video_sample references establish "
+        "temporal scene continuity. Do not invent a violation from a reference's intentional "
+        "difference in background, pose, framing or lighting. Reject only an actual contradiction "
+        "of the applicable typed contract, missing/extra required people, a wrong identity or "
+        "wardrobe, forbidden readable text/logo, or an impossible temporal state jump. "
+        "story_characters are allowed participants, not a requirement that each be fully visible; "
+        "only required_visible_characters require a clear on-screen match. Silhouettes, reflections, "
+        "off-screen voices and obscured figures are valid when not explicitly required to be visible. "
+        "When intentional_blackout is true, pass a genuinely full-black candidate with all metrics "
+        "1.0 and no violations; do not demand characters, props or a scene in that end-card frame."
+    )
+    user = json.dumps({
+        "scope": scope, "contract": contract,
+        "picture_manifest": [
+            {"picture": index + 2, "role": ref["role"], "target_id": ref["target_id"]}
+            for index, ref in enumerate(refs)
+        ],
+        "rules": {
+            "character": "exactly one intended character; no text, labels or logos",
+            "location": "empty environment: zero people, zero readable text, zero logos",
+            "prop": "one intended object; zero people, zero text or logo",
+            "anchor": "match canonical cast/world. Require a natural bridge only when the manifest contains previous_tail and continuity_mode is not a fresh identity/scene boundary",
+            "video": "all sampled frames preserve identity, wardrobe, scene and continuous physical state",
+        }.get(scope, "match the canonical contract"),
+    }, ensure_ascii=False)
+    try:
+        return _qa_result(pe.call_vision_json(system, user, images, "drama_visual_qa"), scope=scope)
+    except Exception as exc:
+        return {"status": "unavailable", "scope": scope,
+                "critical_violations": [f"visual_qa_error:{exc}"], "checked_at": time.time()}
+
+
+def _anchor_qa_contract(shot: dict, *, continuity_mode: str | None = None,
+                        source: str | None = None) -> dict:
+    """Build the semantic contract for a still anchor.
+
+    ``character_ids`` describe story participation and often include an unseen
+    speaker or a silhouette.  They must not be treated as a hard demand for two
+    unobscured faces in every first frame.
+    """
+    text = "\n".join(str(shot.get(key) or "") for key in
+                     ("auto_prompt_zh", "prompt_zh", "prompt", "story"))
+    intentional_blackout = any(token in text.lower() for token in
+                               ("full black screen", "black screen", "黑屏", "全黑"))
+    contract = {
+        "shot_id": shot.get("id"),
+        "scene_state_before": shot.get("scene_state_before") or {},
+        "story_characters": shot.get("character_ids") or [],
+        "required_visible_characters": shot.get("required_visible_characters") or [],
+        "visible_props": shot.get("props") or [],
+        "location_id": shot.get("location_id"),
+        "intentional_blackout": intentional_blackout,
+    }
+    if continuity_mode:
+        contract["continuity_mode"] = continuity_mode
+    if source:
+        contract["source"] = source
+    return contract
 
 
 def _drama_config() -> dict:
@@ -96,15 +343,15 @@ def _max_visual_beats() -> int:
 
 def _generation_profile(meta: dict, quality: str = "final") -> tuple[list[int], int]:
     """Resolve the render profile without changing the project's final settings."""
-    final = meta.get("resolution") or [864, 480]
+    final = meta.get("resolution") or [1152, 640]
     try:
         fw, fh = max(256, int(final[0])), max(256, int(final[1]))
     except (TypeError, ValueError, IndexError):
-        fw, fh = 864, 480
+        fw, fh = 1152, 640
     try:
-        final_steps = max(1, int(meta.get("steps", 15)))
+        final_steps = max(1, int(meta.get("steps", cc.default_steps())))
     except (TypeError, ValueError):
-        final_steps = 15
+        final_steps = cc.default_steps()
     if quality != "draft":
         return [fw, fh], final_steps
     scale = min(1.0, DEBUG_MAX_EDGE / float(max(fw, fh)))
@@ -129,11 +376,46 @@ def project_dir(pid: str) -> str:
     return os.path.join(PROJECTS, _safe_pid(pid))
 
 
+class StoryDataError(ValueError):
+    """A legacy story file exists but cannot be read.
+
+    This is deliberately different from "the file is not there yet": a project
+    that is still being analysed legitimately has no ``bible.json``, while a
+    corrupt one must never be reported as an empty Bible.  The workspace used to
+    render that case as "还没有角色和场景" and invite the user to re-analyse the
+    story, which overwrote work that was merely unreadable.
+    """
+
+
 def _read_json(path: str, default=None):
     try:
         with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
     except (OSError, ValueError):
+        return default
+
+
+def _read_json_or_report(path: str, default, problems: list) -> object:
+    """``_read_json`` that separates a missing file from an unreadable one.
+
+    A missing file is normal (early lifecycle stages) and yields ``default``.  A
+    file that exists but fails to parse, or that cannot be opened, is recorded in
+    ``problems`` so the caller can refuse to pretend the project is empty.
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+    except NotADirectoryError:
+        # ``projects/<pid>`` exists but is not a directory.
+        problems.append(f"{os.path.basename(path)}: 路径不是文件")
+        return default
+    except OSError as exc:
+        problems.append(f"{os.path.basename(path)}: {exc}")
+        return default
+    except ValueError as exc:
+        problems.append(f"{os.path.basename(path)}: JSON 解析失败（{exc}）")
         return default
 
 
@@ -181,7 +463,7 @@ def _asset_entry_and_key(bible: dict, kind: str, target_id: str) -> tuple[dict |
     return None, None
 
 
-def _set_asset_value(pid: str, kind: str, target_id: str, value: dict) -> None:
+def _set_asset_value(pid: str, kind: str, target_id: str, value: dict) -> bool:
     """Update one asset entry using a fresh bible read.
 
     This avoids lost updates when several asset-generation tasks run in
@@ -193,9 +475,54 @@ def _set_asset_value(pid: str, kind: str, target_id: str, value: dict) -> None:
         bible = _load_bible(pid)
         entry, key = _asset_entry_and_key(bible, kind, target_id)
         if entry is None or key is None:
-            return
+            return False
         entry[key] = value
         _save_bible(pid, bible)
+        return True
+
+
+def _merge_persisted_asset_values(pid: str, bible: dict) -> None:
+    """Keep assets written by a concurrent generation task.
+
+    Story analysis can take long enough for the user to start asset generation
+    before ``run_bible`` writes its freshly-normalized Bible. The analyzer's
+    snapshot normally contains empty asset fields, so a plain save would erase
+    images that have already been generated. Callers must hold
+    ``_ASSET_BIBLE_LOCK`` while using this helper and saving ``bible``.
+    """
+    persisted = _load_bible(pid)
+    groups = (
+        ("characters", ("asset", "face_asset", "outfit_asset")),
+        ("locations", ("asset",)),
+        ("props", ("asset",)),
+    )
+    for group, fields in groups:
+        persisted_by_id = {
+            item.get("id"): item for item in persisted.get(group, [])
+            if item.get("id")
+        }
+        for item in bible.get(group, []):
+            old = persisted_by_id.get(item.get("id"))
+            if not old:
+                continue
+            for field in fields:
+                old_value = old.get(field) or {}
+                # A concurrent generator may finish while Bible analysis is still
+                # running. Preserve it only when it was generated for the exact
+                # same visual contract; a matching id/name is not enough.
+                expected = (item.get("_consistency") or {}).get("spec_hash")
+                if (old_value.get("file") or old_value.get("local")) and \
+                        old_value.get("spec_hash") == expected:
+                    item[field] = old_value
+                elif old_value.get("file") or old_value.get("local"):
+                    # Preserve legacy bytes/version history for audit and
+                    # possible rollback, while making the active reference
+                    # ineligible for generation until it is regenerated.
+                    stale = dict(old_value)
+                    stale["status"] = "stale"
+                    stale["qa"] = {**(stale.get("qa") or {}), "status": "stale",
+                                   "reason": "visual contract changed or legacy asset has no spec hash"}
+                    item[field] = stale
 
 
 def safe_project_path(pid: str, rel: str) -> str:
@@ -873,7 +1200,7 @@ def shot_plan_summary(shots: list[dict]) -> dict:
 # --------------------------------------------------------------------------
 
 def create_project(title: str, style_preset: str, style_string: str,
-                   resolution=None, steps: int = 15,
+                   resolution=None, steps: int = 12,
                    speech_cps: float = DEFAULT_SPEECH_CPS,
                    user_id: int | None = None,
                    content_mode: str = "normal") -> dict:
@@ -892,7 +1219,7 @@ def create_project(title: str, style_preset: str, style_string: str,
         "style_preset": style_preset,
         "style_string": (style_string or "").strip(),
         "content_mode": content_mode if content_mode in ("normal", "adult") else "normal",
-        "resolution": [int(resolution[0]), int(resolution[1])] if resolution else [864, 480],
+        "resolution": [int(resolution[0]), int(resolution[1])] if resolution else [1152, 640],
         "steps": int(steps),
         "timing": {"speech_cps": max(float(min_cps),
                                       min(float(max_cps), float(speech_cps or default_cps)))},
@@ -910,7 +1237,7 @@ def create_project(title: str, style_preset: str, style_string: str,
 def update_project_preferences(pid: str, style_preset: str,
                                style_string: str = "",
                                content_mode: str = "normal",
-                               resolution=None) -> dict:
+                               resolution=None, steps: int | None = None) -> dict:
     """Persist story creation choices for an existing legacy drama project."""
     meta = _load_meta(pid)
     if not meta:
@@ -922,6 +1249,8 @@ def update_project_preferences(pid: str, style_preset: str,
     meta["content_mode"] = content_mode if content_mode in ("normal", "adult") else "normal"
     if resolution is not None:
         meta["resolution"] = _normalize_resolution(resolution)
+    if steps is not None:
+        meta["steps"] = max(1, min(100, int(steps)))
     _save_meta(pid, meta)
     return meta
 
@@ -984,14 +1313,25 @@ def list_projects(user: dict | None = None) -> list:
 
 
 def get_project(pid: str, user: dict | None = None) -> dict:
+    root = project_dir(pid)
+    if not os.path.isdir(root):
+        # Checked before the ownership probe: can_access() cannot see a project
+        # whose workspace is gone, and "无权访问" would be the wrong diagnosis
+        # for a workspace that simply no longer exists on disk.
+        raise StoryDataError(f"故事工作区目录不存在：{root}")
     if user is not None and not can_access(user, pid):
         raise ValueError("项目不存在或无权访问")
-    meta, shots, script = _load_meta(pid), _load_shots(pid), _load_script(pid)
+    problems: list = []
+    meta = _read_json_or_report(os.path.join(root, "meta.json"), None, problems)
+    bible = _read_json_or_report(os.path.join(root, "bible.json"), {}, problems)
+    script = _read_json_or_report(os.path.join(root, "script.json"), {}, problems)
+    shots = _read_json_or_report(os.path.join(root, "shots.json"), [], problems)
+    if problems:
+        raise StoryDataError("故事数据无法读取：" + "；".join(problems))
     if meta is not None:
         meta.setdefault("timing", {"speech_cps": _drama_config().get(
             "default_speech_cps", DEFAULT_SPEECH_CPS)})
         meta.setdefault("prompt_language", "zh")
-    bible = _load_bible(pid)
     if (meta or {}).get("prompt_language", "zh") == "zh" and bible and shots:
         if _migrate_shots_to_chinese(bible, shots):
             _save_shots(pid, shots)
@@ -1096,8 +1436,15 @@ def run_bible(pid: str, novel: str) -> dict:
     normalize_script(script)
     _ensure_speaker_ids(bible, script)
     _complete_cast_positions(bible, script)
+    _ensure_bible_contracts(bible)
 
-    _save_bible(pid, bible)
+    # Asset generation runs in parallel with long-running story analysis. A
+    # generation may have completed while this fresh Bible was being built;
+    # merge those durable asset fields before replacing the file.
+    with _ASSET_BIBLE_LOCK:
+        _merge_persisted_asset_values(pid, bible)
+        _ensure_bible_contracts(bible)
+        _save_bible(pid, bible)
     _write_json(os.path.join(project_dir(pid), "script.json"), script)
     meta["stage"] = "assets"
     _save_meta(pid, meta)
@@ -1499,57 +1846,88 @@ def generate_asset_image(pid: str, kind: str, target_id: str, extra: str = "",
         raise ValueError("GPT_IMAGE_* 未配置，请在系统配置中填写图像生成 Provider")
 
     temp_local = os.path.join(assets, f".{save_name}.{secrets.token_hex(4)}.tmp.png")
+    visual_kind = "character" if kind in ("char", "char_face", "char_outfit") else \
+        "location" if kind in ("loc", "location") else "prop"
+    spec_hash = (target.get("_consistency") or {}).get("spec_hash") or \
+        _entity_contract_hash(bible, visual_kind, target)
+    contract = _entity_contract(bible, visual_kind, target)
+    candidate_history = list(previous_asset.get("candidate_history") or [])
     try:
-        # 先生成到临时文件；只有生成与 ComfyUI 上传都完成后才原子替换旧图。
-        if references:
-            ig.generate_image(
-                prompt, temp_local, size=image_size, reference_images=references,
-                operation_key="image_client")
-        else:
-            ig.generate_image(prompt, temp_local, size=image_size,
-                               operation_key="image_client")
-        version = time.time()
-        version_slug = f"{version:.6f}".replace(".", "_")
-        stem, ext = os.path.splitext(save_name)
-        versioned_name = f"{stem}.{version_slug}{ext}"
-        versioned_local = os.path.join(assets, versioned_name)
-        up = cc.upload_file_path(temp_local, versioned_name, subfolder=f"h3_frontend/{pid}")
-        ref = f"{up.get('subfolder', '')}/{up['name']}" if up.get("subfolder") else up["name"]
-        os.replace(temp_local, versioned_local)
-        history = list(previous_asset.get("request_history") or [])
-        if previous_asset.get("generation_request"):
-            history.append(previous_asset["generation_request"])
-        previous_versions = list(previous_asset.get("versions") or [])
-        if not previous_versions and (previous_asset.get("file") or previous_asset.get("local")):
-            previous_versions.append({
-                "version": previous_asset.get("version", 0),
-                "file": previous_asset.get("file"),
-                "local": previous_asset.get("local"),
-                "created_at": previous_asset.get("version", 0),
-                "prompt": (previous_asset.get("generation_request") or {}).get("body", {}).get("prompt", ""),
-            })
-        new_version = {
-            "version": version, "file": ref, "local": f"assets/{versioned_name}",
-            "created_at": version, "prompt": prompt,
-        }
-        new_asset = {
-            "source": provider.get("model") or "image-provider",
-            "file": ref, "local": f"assets/{versioned_name}",
-            "version": version, "generation_request": generation_request,
-            "request_history": history[-10:],
-            "versions": (previous_versions + [new_version])[-10:],
-        }
-        _set_asset_value(pid, kind, target_id, new_asset)
-        return {
-            "path": f"assets/{versioned_name}", "ref": ref, "kind": kind,
-            "target_id": target_id, "prompt": prompt, "request": generation_request,
-            "references": reference_meta, "version": version,
-            "versions": (previous_versions + [new_version])[-10:],
-        }
+        # Candidates are never mounted before the independent visual judge
+        # approves them. This is what prevents a polluted location or a wrong
+        # wardrobe from becoming a production reference.
+        attempts = _consistency_attempts("asset_attempts", 3)
+        for attempt in range(1, attempts + 1):
+            if references:
+                ig.generate_image(prompt, temp_local, size=image_size,
+                                  reference_images=references, operation_key="image_client")
+            else:
+                ig.generate_image(prompt, temp_local, size=image_size, operation_key="image_client")
+            qa = _visual_qa(visual_kind, contract, temp_local)
+            version = time.time()
+            version_slug = f"{version:.6f}".replace(".", "_")
+            stem, ext = os.path.splitext(save_name)
+            if qa.get("status") != "passed":
+                rejected_name = f"{stem}.rejected_{attempt}.{version_slug}{ext}"
+                rejected_local = os.path.join(assets, rejected_name)
+                os.replace(temp_local, rejected_local)
+                candidate_history.append({
+                    "version": version, "local": f"assets/{rejected_name}", "attempt": attempt,
+                    "prompt": prompt, "spec_hash": spec_hash, "qa": qa,
+                    "content_sha256": _file_sha256(rejected_local), "status": "rejected",
+                })
+                # Keep repair instructions factual and bounded; do not let a
+                # failing judge rewrite the canonical asset definition.
+                directives = "; ".join(qa.get("repair_directives") or [])
+                if directives:
+                    prompt = prompt + f" Strict correction for this retry: {directives}."
+                    request_body["prompt"] = prompt
+                continue
+            versioned_name = f"{stem}.{version_slug}{ext}"
+            versioned_local = os.path.join(assets, versioned_name)
+            up = cc.upload_file_path(temp_local, versioned_name, subfolder=f"h3_frontend/{pid}")
+            ref = f"{up.get('subfolder', '')}/{up['name']}" if up.get("subfolder") else up["name"]
+            os.replace(temp_local, versioned_local)
+            history = list(previous_asset.get("request_history") or [])
+            if previous_asset.get("generation_request"):
+                history.append(previous_asset["generation_request"])
+            previous_versions = list(previous_asset.get("versions") or [])
+            if not previous_versions and (previous_asset.get("file") or previous_asset.get("local")):
+                previous_versions.append({
+                    "version": previous_asset.get("version", 0), "file": previous_asset.get("file"),
+                    "local": previous_asset.get("local"), "created_at": previous_asset.get("version", 0),
+                    "prompt": (previous_asset.get("generation_request") or {}).get("body", {}).get("prompt", ""),
+                    "spec_hash": previous_asset.get("spec_hash"), "qa": previous_asset.get("qa"),
+                })
+            new_version = {
+                "version": version, "file": ref, "local": f"assets/{versioned_name}",
+                "created_at": version, "prompt": prompt, "spec_hash": spec_hash, "qa": qa,
+                "content_sha256": _file_sha256(versioned_local), "status": "passed",
+            }
+            new_asset = {
+                "source": provider.get("model") or "image-provider", "file": ref,
+                "local": f"assets/{versioned_name}", "version": version,
+                "generation_request": generation_request, "request_history": history[-10:],
+                "versions": (previous_versions + [new_version])[-10:],
+                "candidate_history": candidate_history[-20:], "spec_hash": spec_hash,
+                "contract": contract, "content_sha256": new_version["content_sha256"],
+                "qa": qa, "status": "ready",
+            }
+            if not _set_asset_value(pid, kind, target_id, new_asset):
+                raise RuntimeError(
+                    f"Production Bible 中不存在资产目标 {kind}:{target_id}，图片已保存但未挂载。"
+                )
+            return {"path": f"assets/{versioned_name}", "ref": ref, "kind": kind,
+                    "target_id": target_id, "prompt": prompt, "request": generation_request,
+                    "references": reference_meta, "version": version,
+                    "qa": qa, "versions": (previous_versions + [new_version])[-10:]}
+        raise RuntimeError("资产候选未通过视觉一致性质检")
     except Exception as e:
         failed = dict(generation_request)
-        failed.update({"failed_at": time.time(), "error": str(e)})
+        failed.update({"failed_at": time.time(), "error": str(e),
+                       "candidate_history": candidate_history[-20:]})
         previous_asset["last_failed_request"] = failed
+        previous_asset["candidate_history"] = candidate_history[-20:]
         _set_asset_value(pid, kind, target_id, previous_asset)
         raise RuntimeError(f"新图片生成失败，旧图片已保留：{e}")
     finally:
@@ -1579,7 +1957,7 @@ def _asset_batch_targets(bible: dict, kinds: list[str], force: bool) -> list[dic
         if not _character_requires_visual_asset(ch):
             continue
         if "char" in kinds:
-            has = bool((ch.get("asset") or {}).get("file"))
+            has = _asset_ready_for_contract(ch)
             if force or not has:
                 targets.append({"kind": "char", "target_id": ch["id"],
                                 "label": f"角色·{ch.get('name', ch['id'])}"})
@@ -1593,13 +1971,13 @@ def _asset_batch_targets(bible: dict, kinds: list[str], force: bool) -> list[dic
                                 "label": f"服装·{ch.get('name', ch['id'])}"})
     for loc in bible.get("locations", []):
         if "loc" in kinds:
-            has = bool((loc.get("asset") or {}).get("file"))
+            has = _asset_ready_for_contract(loc)
             if force or not has:
                 targets.append({"kind": "loc", "target_id": loc["id"],
                                 "label": f"场景·{loc.get('name', loc['id'])}"})
     for prop in bible.get("props", []):
         if "prop" in kinds:
-            has = bool((prop.get("asset") or {}).get("file"))
+            has = _asset_ready_for_contract(prop)
             if force or not has:
                 targets.append({"kind": "prop", "target_id": prop["id"],
                                 "label": f"道具·{prop.get('name', prop['id'])}"})
@@ -1743,27 +2121,36 @@ def _asset_step(pid: str, kind: str, target_id: str) -> dict:
     """
     bible = _load_bible(pid)
     local_file = None
+    asset_value = {}
     if kind == "char":
         ch = next((c for c in bible.get("characters", []) if c["id"] == target_id), None)
         if ch:
-            local_file = (ch.get("asset") or {}).get("local")
+            asset_value = ch.get("asset") or {}
+            local_file = asset_value.get("local")
     elif kind == "char_face":
         ch = next((c for c in bible.get("characters", []) if c["id"] == target_id), None)
         if ch:
-            local_file = (ch.get("face_asset") or {}).get("local")
+            asset_value = ch.get("face_asset") or {}
+            local_file = asset_value.get("local")
     elif kind == "char_outfit":
         ch = next((c for c in bible.get("characters", []) if c["id"] == target_id), None)
         if ch:
-            local_file = (ch.get("outfit_asset") or {}).get("local")
+            asset_value = ch.get("outfit_asset") or {}
+            local_file = asset_value.get("local")
     elif kind == "loc":
         loc = next((l for l in bible.get("locations", []) if l["id"] == target_id), None)
         if loc:
-            local_file = (loc.get("asset") or {}).get("local")
+            asset_value = loc.get("asset") or {}
+            local_file = asset_value.get("local")
     elif kind == "prop":
         prop = next((p for p in bible.get("props", []) if p["id"] == target_id), None)
         if prop:
-            local_file = (prop.get("asset") or {}).get("local")
-    if local_file:
+            asset_value = prop.get("asset") or {}
+            local_file = asset_value.get("local")
+    # A stale locally cached image is evidence, not a valid shortcut. Reusing
+    # it here would bypass the new contract and visual QA gates.
+    if local_file and not asset_value.get("file") and asset_value.get("spec_hash") and \
+            (asset_value.get("qa") or {}).get("status") == "passed":
         path = safe_project_path(pid, local_file)
         if os.path.isfile(path):
             return _upload_local_asset(pid, kind, target_id, local_file)
@@ -1777,7 +2164,11 @@ def _upload_local_asset(pid: str, kind: str, target_id: str, local_rel: str) -> 
     up = cc.upload_file_path(path, filename, subfolder=f"h3_frontend/{pid}")
     ref = f"{up.get('subfolder', '')}/{up['name']}" if up.get("subfolder") else up["name"]
     asset_value = {"source": "existing-local-image", "file": ref, "local": local_rel}
-    _set_asset_value(pid, kind, target_id, asset_value)
+    if not _set_asset_value(pid, kind, target_id, asset_value):
+        raise RuntimeError(
+            f"Production Bible 中不存在资产目标 {kind}:{target_id}，"
+            "本地图片已保留但未挂载；请刷新故事分析后重试。"
+        )
     return {"path": local_rel, "ref": ref, "kind": kind, "target_id": target_id}
 
 
@@ -1970,6 +2361,7 @@ def plan_shots(pid: str, speech_cps: float | None = None) -> list:
 
     old = _load_shots(pid)
     _archive_shots(pid, old)
+    _scene_states(bible, script, shots)
     _save_bible(pid, bible)
     _write_json(os.path.join(project_dir(pid), "script.json"), script)
     _save_shots(pid, shots)
@@ -1991,6 +2383,7 @@ def validate_shots(pid: str) -> dict:
     locs = {l["id"]: l for l in bible.get("locations", [])}
     char_names = {c["id"]: c.get("name", c["id"]) for c in bible.get("characters", [])}
     _repair_shot_seating(bible, script, shots)
+    _scene_states(bible, script, shots)
     for s in shots:
         sid, loc_id = s.get("id"), s.get("location_id")
         # 1. reference completeness
@@ -2024,6 +2417,66 @@ def validate_shots(pid: str) -> dict:
         issues.append(f"{summary['overloaded']} 镜超载")
     _save_shots(pid, shots)
     return {"ok": not issues, "issues": issues, "summary": summary, "shot_count": len(shots)}
+
+
+def _scene_states(bible: dict, script: dict, shots: list[dict]) -> bool:
+    """Compile a durable scene-state ledger without changing shot visibility.
+
+    `character_ids` describes who the camera sees, not who has magically left
+    the room. Keeping these concepts separate turns coverage cuts into bridge
+    anchors instead of independent worlds.
+    """
+    scene_defs = {scene.get("id"): scene for scene in (script.get("scenes") or [])}
+    ledgers: dict[str, dict] = {}
+    changed = False
+    for shot in sorted(shots, key=lambda item: item.get("index", 0)):
+        scene_id = shot.get("scene_id")
+        scene = scene_defs.get(scene_id) or {}
+        key = f"{scene_id}:{shot.get('location_id')}"
+        previous = ledgers.get(key)
+        initial_people = list(scene.get("character_ids") or shot.get("character_ids") or [])
+        before = dict(previous or {
+            "present_character_ids": initial_people,
+            "present_prop_ids": [], "environment": {},
+        })
+        visible = list(shot.get("character_ids") or [])
+        visible_props = list(shot.get("props") or [])
+        after = {
+            "present_character_ids": list(dict.fromkeys(
+                [*before.get("present_character_ids", []), *visible])),
+            "present_prop_ids": list(dict.fromkeys(
+                [*before.get("present_prop_ids", []), *visible_props])),
+            "environment": dict(before.get("environment") or {}),
+        }
+        # Explicit entry/exit verbs are the only v1 cause of a physical cast
+        # update. Speaker or coverage changes are deliberately not inferred as
+        # exits.
+        text = " ".join(str(shot.get(field) or "") for field in ("action", "action_en", "director_notes"))
+        lower = text.lower()
+        for cid in list(after["present_character_ids"]):
+            aliases = [cid]
+            char = next((item for item in bible.get("characters", []) if item.get("id") == cid), {})
+            aliases.append(str(char.get("name") or ""))
+            if any(alias and alias.lower() in lower for alias in aliases):
+                if re.search(r"\b(leaves?|exits?|walks out)\b|离开|走出|退出", lower):
+                    after["present_character_ids"].remove(cid)
+        state_before = {
+            **before, "visible_character_ids": visible, "visible_prop_ids": visible_props,
+            "camera_scale": _camera_scale(shot.get("camera")),
+            "shot_group": shot.get("shot_group"),
+        }
+        state_after = {**after, "visible_character_ids": visible,
+                       "visible_prop_ids": visible_props,
+                       "camera_scale": _camera_scale(shot.get("camera"))}
+        state_before["hash"] = _stable_hash(state_before)
+        state_after["hash"] = _stable_hash(state_after)
+        if shot.get("scene_state_before") != state_before or shot.get("scene_state_after") != state_after:
+            shot["scene_state_before"] = state_before
+            shot["scene_state_after"] = state_after
+            shot["continuity_group"] = key
+            changed = True
+        ledgers[key] = after
+    return changed
 
 
 def _manual_complexity(action: str) -> str:
@@ -2143,8 +2596,16 @@ def edit_shot(pid: str, shot_id: str, patch: dict) -> dict:
     requested = max(_min_shot_seconds(),
                     min(_max_shot_seconds(),
                         float(edited.get("duration", _min_shot_seconds()))))
+    kept_keyframes = list(edited.get("keyframes") or [])
     replacements, _ = _repair_existing_shot(edited, _speech_cps(meta),
                                              _next_shot_number(shots), requested)
+    if kept_keyframes:
+        # _repair_existing_shot rebuilds the record from packed script units, and
+        # that template starts from "keyframes": []. Without this, editing the
+        # action or duration of a shot silently discarded every reference frame
+        # the user had attached. If the shot had to be re-split, the frames stay
+        # with the first replacement — the one that keeps the original id.
+        replacements[0]["keyframes"] = kept_keyframes
     shots[pos:pos + 1] = replacements
     for i, shot in enumerate(shots):
         shot["index"] = i
@@ -2191,7 +2652,7 @@ def _character_requires_visual_asset(character: dict) -> bool:
 
 
 def _asset_preflight(bible: dict, shots: list[dict], shot_ids: list[str] | None = None,
-                     pid: str | None = None) -> tuple[list[str], list[str]]:
+                     pid: str | None = None, strict: bool = False) -> tuple[list[str], list[str]]:
     """Check that every shot about to render has its identity/world assets ready.
 
     Missing character/prop images are hard blockers (they are the direct cause of
@@ -2214,30 +2675,39 @@ def _asset_preflight(bible: dict, shots: list[dict], shot_ids: list[str] | None 
                 continue
             if ch and not (ch.get("asset") or {}).get("file"):
                 blockers.append(f"{s['id']}: 角色 {ch.get('name', cid)} 缺少人物参考图")
+            elif ch and strict and not _asset_ready_for_contract(ch):
+                blockers.append(f"{s['id']}: 角色 {ch.get('name', cid)} 的参考图已失效或未通过视觉质检")
             elif ch and pid and not _local_asset_present(pid, ch, cid):
                 blockers.append(f"{s['id']}: 角色 {ch.get('name', cid)} 的本地参考图缺失，请重新上传或生成")
         for prop_id in (s.get("props") or []):
             prop = props.get(prop_id)
             if prop and not (prop.get("asset") or {}).get("file"):
                 blockers.append(f"{s['id']}: 道具 {prop.get('name', prop_id)} 缺少参考图")
+            elif prop and strict and not _asset_ready_for_contract(prop):
+                blockers.append(f"{s['id']}: 道具 {prop.get('name', prop_id)} 的参考图已失效或未通过视觉质检")
             elif prop and pid and not _local_asset_present(pid, prop, prop_id):
                 blockers.append(f"{s['id']}: 道具 {prop.get('name', prop_id)} 的本地参考图缺失，请重新上传或生成")
         loc = locs.get(s.get("location_id"))
         if loc and not (loc.get("asset") or {}).get("file"):
             warnings.append(f"{s['id']}: 场景 {loc.get('name', s.get('location_id'))} 缺少场景图")
+        elif loc and strict and not _asset_ready_for_contract(loc):
+            blockers.append(f"{s['id']}: 场景 {loc.get('name', s.get('location_id'))} 已失效或未通过空场景质检")
     return list(dict.fromkeys(blockers)), list(dict.fromkeys(warnings))
 
 
-def preflight_shots(pid: str, shot_ids: list[str] | None = None) -> dict:
+def preflight_shots(pid: str, shot_ids: list[str] | None = None,
+                    quality: str = "final") -> dict:
     shots, meta = _load_shots(pid), _load_meta(pid)
     cps, changed, out = _speech_cps(meta), False, []
     next_number = _next_shot_number(shots)
     bible = _load_bible(pid)
     script = _load_script(pid)
+    contracts_changed = _ensure_bible_contracts(bible)
     if bible and script:
         _complete_cast_positions(bible, script)
         _save_bible(pid, bible)
     seating_changed = _repair_shot_seating(bible, script, shots) if bible and script else False
+    state_changed = _scene_states(bible, script, shots) if bible and script else False
     for shot in shots:
         capacity = shot.get("capacity") or {}
         if not capacity or capacity.get("status") == "over" or \
@@ -2250,17 +2720,82 @@ def preflight_shots(pid: str, shot_ids: list[str] | None = None) -> dict:
     for i, shot in enumerate(out):
         shot["index"] = i
     _stamp_split_reasons(out)
+    if bible and script:
+        state_changed = _scene_states(bible, script, out) or state_changed
     if any((s.get("capacity") or {}).get("status") != "safe" for s in out):
         raise ValueError("shot timing preflight found content that cannot fit safely")
-    blockers, warnings = _asset_preflight(bible, out, shot_ids, pid)
+    strict = quality == "final" and _strict_final_consistency()
+    if strict and not pe.vision_available("drama_visual_qa"):
+        raise ValueError("最终版一致性质检模型未配置：请在 AI API 中为 drama_visual_qa 选择支持图片输入的模型")
+    blockers, warnings = _asset_preflight(bible, out, shot_ids, pid, strict=strict)
     if blockers:
         raise ValueError("资产未就绪，已阻止生成：\n" + "\n".join(blockers))
     if changed:
         _archive_shots(pid, shots)
-    if changed or seating_changed:
+    if changed or seating_changed or state_changed:
         _save_shots(pid, out)
+    if contracts_changed:
+        _save_bible(pid, bible)
     return {"changed": changed, "shots": out, "summary": shot_plan_summary(out),
             "asset_warnings": warnings}
+
+
+def consistency_audit(pid: str, apply: bool = True) -> dict:
+    """Audit all durable visual dependencies and optionally mark stale outputs."""
+    bible, script, shots = _load_bible(pid), _load_script(pid), _load_shots(pid)
+    bible_changed = _ensure_bible_contracts(bible)
+    state_changed = _scene_states(bible, script, shots) if bible and script else False
+    entities = []
+    by_kind = (("characters", "character"), ("locations", "location"), ("props", "prop"))
+    for group, kind in by_kind:
+        for entry in bible.get(group, []) or []:
+            ready = _asset_ready_for_contract(entry)
+            entities.append({"kind": kind, "id": entry.get("id"), "ready": ready,
+                             "spec_hash": (entry.get("_consistency") or {}).get("spec_hash"),
+                             "qa": (entry.get("asset") or {}).get("qa")})
+    chars = {item.get("id"): item for item in bible.get("characters", [])}
+    locs = {item.get("id"): item for item in bible.get("locations", [])}
+    props = {item.get("id"): item for item in bible.get("props", [])}
+    stale_shots = []
+    for shot in shots:
+        dependency_hashes = {
+            "bible": (bible.get("consistency") or {}).get("contract_hash"),
+            "characters": {cid: (chars.get(cid, {}).get("_consistency") or {}).get("spec_hash")
+                           for cid in (shot.get("character_ids") or [])},
+            "location": (locs.get(shot.get("location_id"), {}).get("_consistency") or {}).get("spec_hash"),
+            "props": {prop_id: (props.get(prop_id, {}).get("_consistency") or {}).get("spec_hash")
+                      for prop_id in (shot.get("props") or [])},
+            "scene_state": (shot.get("scene_state_before") or {}).get("hash"),
+        }
+        refs_ready = all(_asset_ready_for_contract(chars[cid]) for cid in (shot.get("character_ids") or [])
+                         if cid in chars and _character_requires_visual_asset(chars[cid])) and \
+            all(_asset_ready_for_contract(props[prop_id]) for prop_id in (shot.get("props") or []) if prop_id in props) and \
+            (not shot.get("location_id") or (shot.get("location_id") in locs and
+             _asset_ready_for_contract(locs[shot["location_id"]])))
+        changed_dependency = shot.get("dependency_hashes") not in (None, dependency_hashes)
+        if apply:
+            shot["dependency_hashes"] = dependency_hashes
+        if not refs_ready or changed_dependency:
+            stale_shots.append(shot.get("id"))
+            if apply and shot.get("status") == "done":
+                shot["status"] = "stale"
+                shot["error"] = "Production Bible 或视觉资产已变化，需自动重建"
+                shot["output_video"] = None
+                shot["last_frame"] = None
+                shot["first_frame_ref"] = None
+                shot["request_snapshot"] = None
+                if shot.get("anchor_keyframe"):
+                    shot["anchor_keyframe"] = {**shot["anchor_keyframe"],
+                                                "status": "stale", "confirmed": False}
+    stale_assets = [item for item in entities if not item["ready"]]
+    if apply and (bible_changed or state_changed):
+        _save_bible(pid, bible)
+    if apply and (state_changed or stale_shots):
+        _save_shots(pid, shots)
+    return {"schema_version": CONSISTENCY_SCHEMA_VERSION,
+            "bible_revision": (bible.get("consistency") or {}).get("revision"),
+            "assets": entities, "stale_assets": stale_assets,
+            "stale_shot_ids": stale_shots, "ok": not stale_assets and not stale_shots}
 
 
 def reset_shots(pid: str, shot_ids: list[str] | None = None) -> dict:
@@ -2278,6 +2813,12 @@ def reset_shots(pid: str, shot_ids: list[str] | None = None) -> dict:
         s["prompt_id"] = None
         s["output_video"] = None
         s["attempts"] = 0
+        s["last_frame"] = None
+        s["first_frame_ref"] = None
+        s["request_snapshot"] = None
+        s["ref_pictures"] = []
+        if s.get("anchor_keyframe"):
+            s["anchor_keyframe"] = {**s["anchor_keyframe"], "status": "stale", "confirmed": False}
         changed += 1
     if changed:
         _save_shots(pid, shots)
@@ -3448,6 +3989,40 @@ def build_shot_prompt_i2v(bible: dict, shot: dict) -> str:
         f"non_diegetic_music: {music}")
 
 
+_IDENTITY_RISK_TOKENS = (
+    "hoodie", "jacket", "coat", "sweater", "t-shirt", "tshirt", "uniform",
+    "dress", "skirt", "jeans", "suit", "tie", "ponytail", "beard", "glasses",
+    "冬季夹克", "卫衣", "外套", "连衣裙", "西装", "领带", "马尾", "眼镜",
+)
+
+
+def _prompt_identity_safe(bible: dict, shot: dict, prompt: str) -> bool:
+    """Reject polish that introduces visual identity facts outside the Bible."""
+    profile = " ".join(
+        f"{item.get('appearance', '')} {item.get('outfit', '')}".lower()
+        for item in bible.get("characters", []) if item.get("id") in (shot.get("character_ids") or [])
+    )
+    text = str(prompt or "").lower()
+    return not any(token in text and token not in profile for token in _IDENTITY_RISK_TOKENS)
+
+
+def _append_identity_contract(pid: str, bible: dict, shot: dict, prompt: str,
+                              mode: str) -> str:
+    """Append immutable references after any optional prose enhancement."""
+    if "CHARACTER IDENTITY LOCK:" in prompt:
+        return prompt
+    refs = [ref for ref in _keyframe_reference_paths(pid, bible, shot)
+            if ref.get("role") == "character"]
+    if not refs:
+        return prompt
+    labels = "; ".join(
+        f"<Picture {index + (2 if mode == 'i2v' else 1)}> is {ref['target_id']}: preserve face, hairstyle, "
+        "body proportions and wardrobe exactly; no redesign, replacement or wardrobe change"
+        for index, ref in enumerate(refs)
+    )
+    return prompt + "\n\nCHARACTER IDENTITY LOCK: " + labels + "."
+
+
 def _enhance_default_shot_prompt(pid: str, bible: dict, shot: dict, draft: str,
                                  mode: str, ref_pictures: list[dict] | None = None,
                                  draft_zh: str | None = None) -> str:
@@ -3478,7 +4053,7 @@ def _enhance_default_shot_prompt(pid: str, bible: dict, shot: dict, draft: str,
     digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:24]
     if (shot.get("auto_prompt_hash") == digest and shot.get("auto_prompt")
             and (not draft_zh or shot.get("auto_prompt_zh"))):
-        return shot["auto_prompt"]
+        return _append_identity_contract(pid, bible, shot, shot["auto_prompt"], mode)
     improved_zh = draft_zh
     if draft_zh:
         try:
@@ -3514,19 +4089,20 @@ def _enhance_default_shot_prompt(pid: str, bible: dict, shot: dict, draft: str,
         required = ("integrated_multimodal_description:", "overall_soundscape:",
                     "non_diegetic_music:")
         if (enhanced and all(section in enhanced for section in required)
-                and (mode != "i2v" or enhanced.startswith("For the target video"))):
+                and (mode != "i2v" or enhanced.startswith("For the target video"))
+                and _prompt_identity_safe(bible, shot, enhanced)):
             shot["auto_prompt_hash"] = digest
             shot["auto_prompt"] = enhanced
             shot["auto_prompt_engine"] = "llm_h3_quality_pass"
             shot["prompt_zh"] = improved_zh or shot.get("prompt_zh") or ""
-            return enhanced
+            return _append_identity_contract(pid, bible, shot, enhanced, mode)
     except Exception as exc:
         print(f"[drama] default {mode} prompt quality pass failed for {shot.get('id')}: {exc}", flush=True)
     shot["auto_prompt_hash"] = digest
     shot["auto_prompt"] = draft
     shot["auto_prompt_engine"] = "deterministic_fallback"
     shot["prompt_zh"] = improved_zh or shot.get("prompt_zh") or ""
-    return draft
+    return _append_identity_contract(pid, bible, shot, draft, mode)
 
 
 def build_shot_prompt_zh_i2v(bible: dict, shot: dict) -> str:
@@ -3842,10 +4418,8 @@ def _continuity_boundary_mode(prev: dict | None, shot: dict,
     if (prev.get("scene_id") != shot.get("scene_id") or
             prev.get("location_id") != shot.get("location_id")):
         return "independent"
-    # I2V accepts one first-frame image, so a raw tail cannot introduce a new
-    # on-screen identity or prop. Force an image-model anchor whenever the cast
-    # or key props change; that anchor combines the tail with the current
-    # Production Bible references before H3 sees it.
+    # Camera visibility is not physical presence. A dialogue cut from a two-shot
+    # to a close-up must remain in the same world through a bridge anchor.
     if set(prev.get("character_ids") or []) != set(shot.get("character_ids") or []):
         return "reframe"
     if set(prev.get("props") or []) != set(shot.get("props") or []):
@@ -3866,10 +4440,13 @@ def _continuity_identity_boundary(prev: dict | None, shot: dict) -> bool:
     """
     if not prev:
         return False
-    return bool(
-        set(prev.get("character_ids") or []) != set(shot.get("character_ids") or [])
-        or set(prev.get("props") or []) != set(shot.get("props") or [])
-    )
+    if prev.get("scene_id") != shot.get("scene_id") or prev.get("location_id") != shot.get("location_id"):
+        return True
+    before = (prev.get("scene_state_after") or {}).get("present_character_ids") or []
+    after = (shot.get("scene_state_before") or {}).get("present_character_ids") or []
+    # A genuine explicit entrance/exit needs a bridge composition, but not an
+    # independent world reset. The caller uses this only as audit information.
+    return set(before) != set(after)
 
 
 def _can_reuse_previous_tail(prev: dict | None, shot: dict,
@@ -3878,7 +4455,7 @@ def _can_reuse_previous_tail(prev: dict | None, shot: dict,
     if not prev or not (prev.get("last_frame") or prev.get("last_frame_draft")):
         return False
     mode = boundary_mode or _continuity_boundary_mode(prev, shot)
-    return mode == "direct" and not _continuity_identity_boundary(prev, shot)
+    return mode == "direct"
 
 
 def generate_composed_keyframe(pid: str, bible: dict, shot: dict,
@@ -3890,7 +4467,8 @@ def generate_composed_keyframe(pid: str, bible: dict, shot: dict,
     shotdir = os.path.join(project_dir(pid), "shots", shot["id"])
     os.makedirs(shotdir, exist_ok=True)
     visual_safe = (_load_meta(pid) or {}).get("content_mode") == "adult"
-    enhancement_only = bool(prev_last_frame_path and os.path.isfile(prev_last_frame_path))
+    enhancement_only = bool(prev_last_frame_path and os.path.isfile(prev_last_frame_path) and
+                            continuity_mode in ("restore", "tail_restore"))
     if enhancement_only:
         # The real decoded tail is already the correct composition.  Passing Bible
         # images here would turn restoration into a fresh scene composition and can
@@ -3911,7 +4489,8 @@ def generate_composed_keyframe(pid: str, bible: dict, shot: dict,
     out_path = os.path.join(shotdir, f"keyframe_anchor_{cache_key}.png")
     source_path = os.path.join(shotdir, f"keyframe_anchor_{cache_key}_source.png")
     current = shot.get("anchor_keyframe") or {}
-    if not force and current.get("base_cache_key", current.get("cache_key")) == base_cache_key:
+    if not force and current.get("base_cache_key", current.get("cache_key")) == base_cache_key and \
+            (current.get("qa") or {}).get("status") == "passed":
         current_path = current.get("local")
         if current_path:
             cached = safe_project_path(pid, current_path)
@@ -3946,6 +4525,19 @@ def generate_composed_keyframe(pid: str, bible: dict, shot: dict,
             if similarity < 0.88:
                 print(f"[drama] tail enhancement rejected for {shot['id']}: similarity={similarity:.3f}", flush=True)
                 return None
+        anchor_contract = _anchor_qa_contract(shot, continuity_mode=continuity_mode)
+        qa_refs = ([{"path": prev_last_frame_path, "role": "previous_tail",
+                    "target_id": "previous_shot"}] if prev_last_frame_path else []) + [
+            ref for ref in refs if ref.get("path") != prev_last_frame_path]
+        qa = _visual_qa("anchor", anchor_contract, out_path, qa_refs)
+        if qa.get("status") != "passed":
+            candidates = list(shot.get("anchor_keyframe_candidates") or [])
+            candidates.append({"local": os.path.relpath(out_path, project_dir(pid)),
+                               "source_local": os.path.relpath(source_path, project_dir(pid)),
+                               "cache_key": cache_key, "qa": qa, "status": "rejected",
+                               "created_at": time.time()})
+            shot["anchor_keyframe_candidates"] = candidates[-10:]
+            return None
         previous = dict(current) if current else None
         versions = list(shot.get("anchor_keyframe_versions") or [])
         relative = os.path.relpath(out_path, project_dir(pid))
@@ -3967,6 +4559,7 @@ def generate_composed_keyframe(pid: str, bible: dict, shot: dict,
                            for i, ref in enumerate(refs)],
             "quality_check": {"dimensions_match": True,
                               "file_size": os.path.getsize(out_path)},
+            "qa": qa,
         }
         return out_path
     except Exception as exc:
@@ -4001,6 +4594,12 @@ def _generate_local_tail_repair(pid: str, shot: dict, w: int, h: int,
         ], check=True, timeout=90, capture_output=True)
         if not os.path.isfile(out_path) or os.path.getsize(out_path) <= 1000:
             return None
+        qa = _visual_qa("anchor", _anchor_qa_contract(
+            shot, source="local_tail_repair"), out_path,
+            [{"path": prev_last_frame_path, "role": "previous_tail",
+                       "target_id": "previous_shot"}])
+        if qa.get("status") != "passed":
+            return None
         previous = dict(shot.get("anchor_keyframe") or {}) or None
         versions = list(shot.get("anchor_keyframe_versions") or [])
         if previous:
@@ -4018,6 +4617,7 @@ def _generate_local_tail_repair(pid: str, shot: dict, w: int, h: int,
             "quality_check": {"dimensions_match": True,
                               "file_size": os.path.getsize(out_path),
                               "provider_fallback": True},
+            "qa": qa,
         }
         return out_path
     except Exception as exc:
@@ -4044,19 +4644,41 @@ def generate_shot_anchor_keyframe(pid: str, shot_id: str,
             "shots", prev["id"], prev["last_frame"]))
         if os.path.isfile(candidate):
             prev_path = candidate
-    w, h = (meta or {}).get("resolution", [864, 480])
-    path = generate_composed_keyframe(
-        pid, bible, shot, int(w), int(h), prev_path, force=force,
-        continuity_mode=anchor_mode)
-    if not path and prev_path:
+    w, h = (meta or {}).get("resolution", [1152, 640])
+    # The explicit anchor action is also a recovery operation.  A rejected
+    # candidate is preserved below and the image model gets the configured
+    # retry budget before the UI is asked to intervene.
+    path = None
+    attempts = _consistency_attempts("anchor_attempts", 2)
+    for _attempt in range(attempts):
+        path = generate_composed_keyframe(
+            pid, bible, shot, int(w), int(h), prev_path, force=force or _attempt > 0,
+            continuity_mode=anchor_mode)
+        if path:
+            break
+    if not path and prev_path and not _strict_final_consistency():
         path = _generate_local_tail_repair(pid, shot, int(w), int(h), prev_path)
     if not path:
-        raise RuntimeError("高清锚点生成失败，图片 Provider 未返回可用图片")
+        # Keep rejected candidates and their QA repair directions visible to the
+        # user and to a later automated repair task instead of dropping them.
+        # Reload first: a slow failed task must never overwrite a newer QA pass
+        # written by another worker while this image request was in flight.
+        latest_shots = _load_shots(pid)
+        latest = next((item for item in latest_shots if item.get("id") == shot_id), None)
+        if latest is not None:
+            existing = list(latest.get("anchor_keyframe_candidates") or [])
+            known = {str(item.get("local") or "") for item in existing}
+            for candidate in shot.get("anchor_keyframe_candidates") or []:
+                if str(candidate.get("local") or "") not in known:
+                    existing.append(candidate)
+            latest["anchor_keyframe_candidates"] = existing[-10:]
+            _save_shots(pid, latest_shots)
+        raise RuntimeError("高清锚点候选未通过视觉一致性质检；已保留候选与修复建议")
     _save_shots(pid, shots)
     return {"shot_id": shot_id, "anchor_keyframe": shot["anchor_keyframe"],
             "anchor_keyframe_versions": shot.get("anchor_keyframe_versions") or [],
             "video_resolution": [int(w), int(h)],
-            "video_steps": int((meta or {}).get("steps", 15))}
+            "video_steps": int((meta or {}).get("steps", cc.default_steps()))}
 
 
 def select_shot_anchor_keyframe(pid: str, shot_id: str, cache_key: str) -> dict:
@@ -4071,6 +4693,8 @@ def select_shot_anchor_keyframe(pid: str, shot_id: str, cache_key: str) -> dict:
                    if item.get("cache_key") == cache_key), None)
     if not chosen:
         raise ValueError("锚点候选不存在")
+    if (chosen.get("qa") or {}).get("status") != "passed":
+        raise ValueError("锚点候选未通过视觉一致性质检，不能用于正式生成")
     local = chosen.get("local")
     if not local or not os.path.isfile(safe_project_path(pid, local)):
         raise ValueError("锚点候选文件不存在")
@@ -4089,6 +4713,43 @@ def select_shot_anchor_keyframe(pid: str, shot_id: str, cache_key: str) -> dict:
 # --------------------------------------------------------------------------
 # stage 4: runner
 # --------------------------------------------------------------------------
+
+def _audit_video_candidate(pid: str, bible: dict, shot: dict, clip_path: str,
+                           previous_tail: str | None = None) -> dict:
+    """Sample a final video before it can publish a continuity tail."""
+    shotdir = os.path.dirname(clip_path)
+    sample_dir = os.path.join(shotdir, f"qa_{secrets.token_hex(4)}")
+    os.makedirs(sample_dir, exist_ok=True)
+    try:
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", clip_path],
+            check=True, timeout=30, capture_output=True, text=True)
+        duration = max(0.1, float(probe.stdout.strip()))
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", clip_path,
+                        "-vf", f"fps={5.0 / duration:.8f}", "-frames:v", "5",
+                        os.path.join(sample_dir, "frame_%02d.png")],
+                       check=True, timeout=90, capture_output=True)
+        samples = [os.path.join(sample_dir, name) for name in sorted(os.listdir(sample_dir))
+                   if name.endswith(".png")]
+        if not samples:
+            return {"status": "failed", "scope": "video",
+                    "critical_violations": ["no_video_frames_extracted"], "checked_at": time.time()}
+        refs = ([{"path": previous_tail, "role": "previous_tail", "target_id": "previous_shot"}]
+                if previous_tail and os.path.isfile(previous_tail) else [])
+        refs.extend(ref for ref in _keyframe_reference_paths(pid, bible, shot)
+                    if ref.get("role") in {"character", "location"})
+        contract = {"shot_id": shot.get("id"), "scene_state_before": shot.get("scene_state_before") or {},
+                    "scene_state_after": shot.get("scene_state_after") or {},
+                    "characters": shot.get("character_ids") or [], "props": shot.get("props") or [],
+                    "location_id": shot.get("location_id"), "sample_count": len(samples)}
+        return _visual_qa("video", contract, samples[0], [*samples[1:], *refs])
+    except Exception as exc:
+        return {"status": "failed", "scope": "video",
+                "critical_violations": [f"video_qa_error:{exc}"], "checked_at": time.time()}
+    finally:
+        shutil.rmtree(sample_dir, ignore_errors=True)
+
 
 class DramaRunner:
     """Drives shots through ComfyUI sequentially, one active run per project."""
@@ -4173,8 +4834,6 @@ class DramaRunner:
 
     # -- internals --
     def _harvest(self, pid, shot, history, item):
-        shot["status"] = "done"
-        shot["output_video"] = item
         shotdir = os.path.join(project_dir(pid), "shots", shot["id"])
         os.makedirs(shotdir, exist_ok=True)
         try:
@@ -4182,8 +4841,11 @@ class DramaRunner:
             # Keep debug and final artifacts physically separate. A draft
             # rerun must never overwrite a previously approved final clip or
             # its lossless continuity frame.
-            clip_name = "clip_draft.mp4" if quality_stage == "draft" else "clip.mp4"
-            last_name = "last_frame_draft.png" if quality_stage == "draft" else "last_frame.png"
+            attempt = int(shot.get("attempts") or 1)
+            approved_clip = "clip_draft.mp4" if quality_stage == "draft" else "clip.mp4"
+            approved_last = "last_frame_draft.png" if quality_stage == "draft" else "last_frame.png"
+            clip_name = approved_clip if quality_stage == "draft" else f"clip_candidate_{attempt}.mp4"
+            last_name = approved_last if quality_stage == "draft" else f"last_frame_candidate_{attempt}.png"
             candidate_prefix = "draft_" if quality_stage == "draft" else ""
             url = cc.view_url(item["filename"], item.get("subfolder", ""), item.get("type", "output"))
             last = os.path.join(shotdir, last_name)
@@ -4270,12 +4932,45 @@ class DramaRunner:
                 except Exception:
                     pass
             if quality_stage == "draft":
+                shot["status"] = "done"
+                shot["output_video"] = item
                 shot["last_frame_draft"] = last_name
-            else:
-                shot["last_frame"] = last_name
-            shot["clip_file"] = clip_name
+                shot["clip_file"] = clip_name
+                return True
+            prev = next((item for item in _load_shots(pid)
+                         if item.get("index") == shot.get("index", 0) - 1), None)
+            previous_tail = None
+            if prev and prev.get("last_frame"):
+                candidate = os.path.join(project_dir(pid), "shots", prev.get("id", ""), prev["last_frame"])
+                if os.path.isfile(candidate):
+                    previous_tail = candidate
+            qa = _audit_video_candidate(pid, _load_bible(pid), shot,
+                                        os.path.join(shotdir, clip_name), previous_tail)
+            shot["video_qa"] = qa
+            candidates = list(shot.get("video_candidates") or [])
+            candidates.append({"attempt": attempt, "clip": os.path.relpath(os.path.join(shotdir, clip_name), project_dir(pid)),
+                               "last_frame": os.path.relpath(os.path.join(shotdir, last_name), project_dir(pid)),
+                               "qa": qa, "created_at": time.time()})
+            shot["video_candidates"] = candidates[-10:]
+            if qa.get("status") != "passed":
+                max_attempts = _consistency_attempts("shot_attempts", 2)
+                shot["status"] = "qa_retry" if attempt < max_attempts else "blocked"
+                shot["error"] = ("最终成片未通过视觉一致性质检，准备自动重试"
+                                 if attempt < max_attempts else
+                                 "最终成片未通过视觉一致性质检，已阻断下游连续性")
+                shot["output_video"] = None
+                return False
+            os.replace(os.path.join(shotdir, clip_name), os.path.join(shotdir, approved_clip))
+            os.replace(os.path.join(shotdir, last_name), os.path.join(shotdir, approved_last))
+            shot["status"] = "done"
+            shot["output_video"] = item
+            shot["last_frame"] = approved_last
+            shot["clip_file"] = approved_clip
+            return True
         except Exception as e:
-            shot["error"] = f"done but last-frame extraction failed: {e}"
+            shot["status"] = "blocked"
+            shot["error"] = f"成片候选提取或一致性质检失败: {e}"
+            return False
 
     def _drive(self, pid, shot_ids, stop_ev: threading.Event, quality: str = "final"):
         meta = _load_meta(pid)
@@ -4291,6 +4986,7 @@ class DramaRunner:
         except Exception:
             pass
         wanted = set(shot_ids) if shot_ids else None
+        retry_after_qa: str | None = None
         try:
             if any("split_reason" not in s for s in shots):
                 _stamp_split_reasons(shots)
@@ -4322,6 +5018,9 @@ class DramaRunner:
                     if os.path.isfile(candidate):
                         prev_last_local = candidate
                 identity_boundary = _continuity_identity_boundary(prev, shot)
+                target_contract_changes = bool(prev and (
+                    set(prev.get("character_ids") or []) != set(shot.get("character_ids") or []) or
+                    set(prev.get("props") or []) != set(shot.get("props") or [])))
                 can_reuse_tail = _can_reuse_previous_tail(prev, shot, boundary_mode)
                 # Direct reuse is deliberately short-lived. It is also forbidden
                 # whenever cast/props change: an I2V first frame cannot introduce a
@@ -4339,14 +5038,18 @@ class DramaRunner:
                         up = cc.upload_file_path(path, f"{prev['id']}_last_{frame_version}.png",
                                                 subfolder=f"h3_frontend/{pid}")
                         cont_ref = f"{up.get('subfolder', '')}/{up['name']}"
-                extra_refs = []                        # per-shot keyframe anchors (impossible shots)
+                extra_refs = []                        # per-shot pose/keyframe references
                 for kf_index, kf_path in enumerate(shot.get("keyframes") or []):
                     path = safe_project_path(pid, kf_path)
                     if os.path.isfile(path):
                         frame_version = os.stat(path).st_mtime_ns
                         up = cc.upload_file_path(path, f"{shot['id']}_kf{kf_index}_{frame_version}.png",
                                                 subfolder=f"h3_frontend/{pid}")
-                        extra_refs.append({"file": f"{up.get('subfolder', '')}/{up['name']}"})
+                        extra_refs.append({
+                            "role": "shot_keyframe",
+                            "file": f"{up.get('subfolder', '')}/{up['name']}",
+                            "source": "shot_keyframe",
+                        })
                 shot["seed"] = secrets.randbits(48)
                 shot["quality_stage"] = quality
                 shot["generation_resolution"] = list(render_resolution)
@@ -4375,31 +5078,32 @@ class DramaRunner:
                 # unchanged.
                 needs_anchor = boundary_mode in ("restore", "reframe", "independent")
                 provider_ready = ig.image_gen_available("image_client")
-                if anchored and needs_anchor and not extra_refs and provider_ready:
-                    try:
-                        fresh_target_anchor = boundary_mode == "independent" or identity_boundary
-                        anchor_source = None if fresh_target_anchor else prev_last_local
-                        anchor_mode = "independent" if fresh_target_anchor else boundary_mode
-                        kf_path = generate_composed_keyframe(
-                            pid, bible, shot, w, h,
-                            anchor_source, continuity_mode=anchor_mode)
-                        if kf_path and os.path.isfile(kf_path):
-                            frame_version = os.stat(kf_path).st_mtime_ns
-                            up = cc.upload_file_path(
-                                kf_path, f"{shot['id']}_composed_kf_{frame_version}.png",
-                                subfolder=f"h3_frontend/{pid}")
-                            composed_keyframe_ref = f"{up.get('subfolder', '')}/{up['name']}"
-                            shot["composed_keyframe"] = os.path.basename(kf_path)
-                    except Exception as e:
-                        print(f"[drama] composed keyframe failed for {shot['id']}: {e}",
-                              flush=True)
+                if anchored and needs_anchor and provider_ready:
+                    for anchor_attempt in range(_consistency_attempts("anchor_attempts", 2)):
+                        try:
+                            fresh_target_anchor = boundary_mode == "independent"
+                            anchor_source = None if fresh_target_anchor else prev_last_local
+                            anchor_mode = "independent" if fresh_target_anchor else boundary_mode
+                            kf_path = generate_composed_keyframe(
+                                pid, bible, shot, w, h, anchor_source,
+                                force=anchor_attempt > 0, continuity_mode=anchor_mode)
+                            if kf_path and os.path.isfile(kf_path):
+                                frame_version = os.stat(kf_path).st_mtime_ns
+                                up = cc.upload_file_path(
+                                    kf_path, f"{shot['id']}_composed_kf_{frame_version}.png",
+                                    subfolder=f"h3_frontend/{pid}")
+                                composed_keyframe_ref = f"{up.get('subfolder', '')}/{up['name']}"
+                                shot["composed_keyframe"] = os.path.basename(kf_path)
+                                break
+                        except Exception as e:
+                            print(f"[drama] composed keyframe failed for {shot['id']}: {e}", flush=True)
 
                 # A local pixel repair is safe for a quality/camera reset, but it
                 # cannot introduce a newly appearing character or prop.  Never
                 # use the old tail as a substitute for those immutable Bible refs.
                 if (anchored and boundary_mode in ("restore", "reframe") and
                         not composed_keyframe_ref and prev_last_local and
-                        not identity_boundary):
+                        not target_contract_changes):
                     local_path = _generate_local_tail_repair(
                         pid, shot, w, h, prev_last_local)
                     if local_path:
@@ -4414,9 +5118,29 @@ class DramaRunner:
                 # A reframe/quality reset must never silently fall back to the
                 # degraded tail that triggered it. Stop here and let the durable
                 # task expose the provider error for a safe retry.
+                # A manually reviewed/generated anchor is a durable first-frame
+                # input. Upload it here so a preflight anchor task is not merely
+                # cosmetic; H3 must actually receive it as Picture 1.
+                prebuilt_anchor_ref = None
+                saved_anchor = shot.get("anchor_keyframe") or {}
+                saved_anchor_local = saved_anchor.get("local")
+                if (saved_anchor.get("status", "ready") == "ready" and saved_anchor_local):
+                    try:
+                        saved_anchor_path = safe_project_path(pid, saved_anchor_local)
+                        if os.path.isfile(saved_anchor_path):
+                            frame_version = os.stat(saved_anchor_path).st_mtime_ns
+                            up = cc.upload_file_path(
+                                saved_anchor_path,
+                                f"{shot['id']}_prebuilt_kf_{frame_version}.png",
+                                subfolder=f"h3_frontend/{pid}")
+                            prebuilt_anchor_ref = f"{up.get('subfolder', '')}/{up['name']}"
+                    except (OSError, ValueError) as exc:
+                        print(f"[drama] saved anchor upload failed for {shot['id']}: {exc}",
+                              flush=True)
+
                 if (anchored and boundary_mode in ("restore", "reframe") and
-                        not identity_boundary and
-                        not composed_keyframe_ref):
+                        not composed_keyframe_ref and
+                        not prebuilt_anchor_ref):
                     shot["status"] = "error"
                     shot["error"] = (
                         "连续性锚点修复失败，已阻止使用劣化尾帧继续级联；请重试本镜头"
@@ -4429,11 +5153,11 @@ class DramaRunner:
 
                 # Prefer the clean reconstructed anchor. Direct continuity is a
                 # fail-safe only when the image provider is unavailable/fails.
-                effective_first_frame = composed_keyframe_ref or cont_ref
+                effective_first_frame = composed_keyframe_ref or cont_ref or prebuilt_anchor_ref
                 # Expose the actual policy rather than the preliminary classifier:
                 # a cast/prop transition is an independent target composition even
                 # when the old classifier called it a reframe.
-                continuity_mode = "independent" if identity_boundary else boundary_mode
+                continuity_mode = boundary_mode
                 shot["continuity_mode"] = continuity_mode
                 shot["continuity_depth"] = (
                     int((prev or {}).get("continuity_depth") or 0) + 1
@@ -4441,15 +5165,17 @@ class DramaRunner:
                     (1 if boundary_mode == "local_repair" else 0)
                 )
 
-                # I2VA provides the strongest visual continuity lock. Use it whenever a
-                # first-frame anchor is available (continuity frame, composed keyframe).
-                # Fall back to Ref2VA only when per-shot keyframe anchors exist (I2VA
-                # cannot carry additional reference images) or no anchor is available.
-                use_first_frame = bool(effective_first_frame and not extra_refs)
+                # I2VA provides the strongest visual continuity lock. The native H3
+                # ImageToVideo node accepts one first-frame anchor plus optional
+                # immutable reference images, so pose/keyframe and Bible references
+                # must not force a downgrade to Ref2VA. Ref2VA remains the safe
+                # fallback only when no usable first-frame anchor exists.
+                use_first_frame = bool(effective_first_frame)
                 if use_first_frame:
                     ff_source = (f"anchor_{boundary_mode}" if composed_keyframe_ref
-                                 else "direct_lossless_tail")
-                    if not composed_keyframe_ref:
+                                 else "direct_lossless_tail" if cont_ref
+                                 else "prebuilt_anchor")
+                    if not composed_keyframe_ref and not prebuilt_anchor_ref:
                         # Do not expose a stale image-model anchor from an older
                         # generation as if it were the current unchanged tail.
                         shot["anchor_keyframe"] = None
@@ -4464,7 +5190,7 @@ class DramaRunner:
                     else:
                         prompt = build_shot_prompt_i2v(bible, shot)
                         draft_zh = build_shot_prompt_zh_i2v(bible, shot)
-                        if quality == "draft":
+                        if quality == "draft" or int(shot.get("attempts") or 0) > 1:
                             # The debug pass must get to ComfyUI without two
                             # serial LLM quality-pass calls.  The deterministic
                             # H3 prompt is already persisted by shot planning;
@@ -4473,6 +5199,8 @@ class DramaRunner:
                         else:
                             prompt = _enhance_default_shot_prompt(
                                 pid, bible, shot, prompt, "i2v", draft_zh=draft_zh)
+                        if int(shot.get("attempts") or 0) > 1:
+                            prompt = _append_identity_contract(pid, bible, shot, prompt, "i2v")
                     # Keep the exact first-frame file as Picture 1 while adding
                     # the current Production Bible character images as Picture
                     # 2..N.  The local H3 I2V node treats these as immutable
@@ -4490,13 +5218,28 @@ class DramaRunner:
                             "role": "character_identity",
                             "target_id": ref["target_id"],
                             "file": f"{up.get('subfolder', '')}/{up['name']}",
+                            "source": "production_bible",
                         })
-                    if identity_refs and "Additional immutable identity references:" not in prompt:
-                        prompt += ("\nAdditional immutable identity references: " + "; ".join(
+                    # H3 accepts additional image references alongside Picture 1.
+                    # Keep the first frame as the hard temporal anchor, then append
+                    # both Bible identity images and user-provided shot keyframes.
+                    i2v_refs = [*identity_refs, *extra_refs]
+                    if i2v_refs and "Additional immutable" not in prompt:
+                        identity_lines = [
                             f"<Picture {i + 2}> is the exact identity, face, hair and wardrobe of "
                             f"character {ref['target_id']} and must be preserved."
-                            for i, ref in enumerate(identity_refs))
-                        )
+                            for i, ref in enumerate(identity_refs)
+                        ]
+                        keyframe_offset = 2 + len(identity_refs)
+                        keyframe_lines = [
+                            f"<Picture {keyframe_offset + i}> is a locked shot pose/composition "
+                            "reference; preserve its spatial relationship and physical geometry."
+                            for i, _ref in enumerate(extra_refs)
+                        ]
+                        prompt += "\nAdditional immutable identity references: " + "; ".join(identity_lines) \
+                            if identity_lines else ""
+                        if keyframe_lines:
+                            prompt += "\nAdditional immutable shot references: " + "; ".join(keyframe_lines)
                     shot["prompt"] = prompt
                     if not shot.get("prompt_locked"):
                         shot["prompt_zh"] = shot.get("auto_prompt_zh") or draft_zh
@@ -4508,15 +5251,15 @@ class DramaRunner:
                                      "file": effective_first_frame, "source": ff_source}]
                     ref_pictures.extend({
                         "picture_idx": i + 2, **ref
-                    } for i, ref in enumerate(identity_refs))
+                    } for i, ref in enumerate(i2v_refs))
                     shot["ref_pictures"] = ref_pictures
                     graph = cc.build_t2v_graph(
                         prompt, w, h, duration, shot["seed"], steps,
                         first_frame=effective_first_frame,
-                        reference_images=[ref["file"] for ref in identity_refs],
+                        reference_images=[ref["file"] for ref in i2v_refs],
                         prefix=f"video/MiniMax_H3_{shot['id']}")
                     op_label = (f"adaptive {continuity_mode} anchor" if composed_keyframe_ref
-                                else "direct lossless tail + identity refs" if identity_refs
+                                else "direct lossless tail + immutable refs" if i2v_refs
                                 else "direct lossless tail")
                     operation = f"MiniMax H3 I2VA ({op_label})"
                     parameters = {
@@ -4535,11 +5278,13 @@ class DramaRunner:
                         prompt, ref_pictures = build_shot_prompt(bible, shot, cont_ref, extra_refs)
                         draft_zh, _ = build_shot_prompt_zh(
                             bible, shot, cont_ref, extra_refs)
-                        if quality == "draft":
+                        if quality == "draft" or int(shot.get("attempts") or 0) > 1:
                             shot["prompt_zh"] = draft_zh
                         else:
                             prompt = _enhance_default_shot_prompt(
                                 pid, bible, shot, prompt, "r2v", ref_pictures, draft_zh)
+                        if int(shot.get("attempts") or 0) > 1:
+                            prompt = _append_identity_contract(pid, bible, shot, prompt, "r2v")
                         shot["prompt"], shot["ref_pictures"] = prompt, ref_pictures
                         shot["prompt_zh"] = shot.get("auto_prompt_zh") or draft_zh
                     shot["generation_mode"] = "r2v"
@@ -4602,7 +5347,9 @@ class DramaRunner:
                     if hst:
                         item = cc.find_output_video(hst)
                         if item:
-                            self._harvest(pid, shot, hst, item)
+                            accepted = self._harvest(pid, shot, hst, item)
+                            if not accepted and shot.get("status") == "qa_retry":
+                                retry_after_qa = shot["id"]
                             break
                         st = hst.get("status", {})
                         if st.get("status_str") == "error" or st.get("completed") is False:
@@ -4619,6 +5366,8 @@ class DramaRunner:
                     shot["status"] = "error"
                     shot["error"] = "timeout (40 min)"
                 _save_shots(pid, shots)
+                if retry_after_qa:
+                    break
         except Exception as e:  # runner must never kill the server
             import traceback
             traceback.print_exc()
@@ -4636,6 +5385,10 @@ class DramaRunner:
                 _save_meta(pid, meta)
             with self._lock:
                 self._active.pop(pid, None)
+            if retry_after_qa and not stop_ev.is_set():
+                # Let the current worker leave the active registry first; the
+                # retry uses a new seed and a freshly rebuilt bridge anchor.
+                threading.Timer(0.25, lambda: self.start(pid, [retry_after_qa], quality)).start()
 
     def retry(self, pid: str, shot_id: str) -> str:
         shots = _load_shots(pid)
