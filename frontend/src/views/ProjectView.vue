@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
-import { api, patch, post } from '../api'
+import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
+import { api, errorMessage, patch, post, upload as uploadFile } from '../api'
 import StoryWorkspace from '../components/StoryWorkspace.vue'
 import { useTaskStore } from '../stores/tasks'
+import { isTimelineDirty, normalizeTimeline, serializeTimeline, timelineSnapshot } from '../timeline'
 import type { Asset, Project, StudioTask, Timeline } from '../types'
 
 const route = useRoute()
@@ -14,16 +15,19 @@ const loading = ref(true)
 const tab = ref('create')
 const error = ref('')
 const prompt = ref('')
-const duration = ref(5)
+const duration = ref(7.3)
 const resolution = ref('1152x640')
-const steps = ref(20)
+const steps = ref(12)
 const seed = ref('random')
 const uploading = ref(false)
 const uploadKind = ref('reference')
 const h3Capabilities = ref<Record<string, any> | null>(null)
 const savingTimeline = ref(false)
+const revertingDefaults = ref(false)
 const submitting = ref(false)
 const initialized = ref(false)
+const timelineDirty = ref(false)
+const savedTimeline = ref('null')
 let refreshTimer = 0
 
 const projectId = computed(() => String(route.params.id))
@@ -60,11 +64,18 @@ const uploadHint = computed(() => {
   if (uploadKind.value === 'reference_audio' || uploadKind.value === 'audio') return '仅接受音频'
   return '可选择图片、视频或音频'
 })
+const referenceLimits = computed(() => ({
+  max_images: 9, max_videos: 3, max_audios: 3, max_files: 12,
+  ...(h3Capabilities.value?.reference_limits || {}),
+}))
+
 const preflightIssues = computed(() => {
   const issues: string[] = []
-  const limits = h3Capabilities.value?.reference_limits || {max_images:9,max_videos:3,max_audios:3,max_files:12}
+  const limits = referenceLimits.value
   const hasKeyframes = !!firstFrame.value || !!lastFrame.value
-  if (hasKeyframes && referenceAssets.value.length) issues.push('首/尾帧不能与全能参考素材混用')
+  if (hasKeyframes && (referenceVideos.value.length || referenceAudios.value.length)) {
+    issues.push('I2V/FL2V+参考模式目前只接受参考图片，不能混用参考视频或参考音频')
+  }
   if (inferredMode() === 'r2v' && !referenceImages.value.length && !referenceVideos.value.length) issues.push('不能只用参考音频，请至少加入一张图或一个视频')
   if (referenceImages.value.length > limits.max_images) issues.push(`参考图片最多 ${limits.max_images} 张`)
   if (referenceVideos.value.length > limits.max_videos) issues.push(`参考视频最多 ${limits.max_videos} 个`)
@@ -79,14 +90,17 @@ const preflightIssues = computed(() => {
 async function load(silent = false) {
   if (!silent) loading.value = true
   try {
-    project.value = await api<Project>(`/api/v2/projects/${projectId.value}`)
+    const fresh = await api<Project>(`/api/v2/projects/${projectId.value}`)
     if (!h3Capabilities.value) h3Capabilities.value = await api<Record<string, any>>('/api/v2/h3/capabilities')
-    if (project.value.timeline) {
-      project.value.timeline.bgm ||= {}
-      project.value.timeline.subtitle ||= {}
-      project.value.timeline.export ||= {}
-      project.value.timeline.clips ||= []
-    }
+    // '' matches the explicit "no selection" option. Rows written before this
+    // fix could hold the option's *label* as an asset id; clean them on read.
+    if (fresh.timeline) fresh.timeline = normalizeTimeline(fresh.timeline)
+    // A background poll must not discard edits the user has not saved yet
+    // (clip order, gains, transitions, BGM/subtitle selection).
+    const keepLocalTimeline = silent && timelineDirty.value && project.value?.timeline
+    if (keepLocalTimeline) fresh.timeline = project.value!.timeline
+    else savedTimeline.value = timelineSnapshot(fresh.timeline)
+    project.value = fresh
     // 只在首次加载时把项目默认值填到表单；后续轮询/静默刷新不覆盖用户正在调整的镜头设置。
     if (!initialized.value) {
       const creative = project.value.config?.creative || {}
@@ -101,9 +115,10 @@ async function load(silent = false) {
     // A silent background refresh must not replace a usable workspace with a
     // transient browser/network "Failed to fetch" banner. The next poll and
     // task stream will retry automatically.
-    if (!silent) error.value = e?.message === 'Failed to fetch'
+    const message = errorMessage(e)
+    if (!silent) error.value = /failed to fetch|timeout|超时/i.test(message)
       ? '暂时无法连接服务，正在自动重试'
-      : e.message
+      : message || '项目加载失败'
   }
   finally { loading.value = false }
 }
@@ -112,7 +127,7 @@ async function createTask(operation: string, inputs: Record<string, any>) {
   try {
     const task = await post<StudioTask>(`/api/v2/projects/${projectId.value}/tasks`, { operation, inputs, config_overrides: {} })
     taskStore.merge(task); taskStore.drawerOpen = true
-  } catch (e: any) { error.value = e.message }
+  } catch (e) { error.value = errorMessage(e) || '任务提交失败' }
 }
 async function optimize() {
   if (!prompt.value.trim() || submitting.value) return
@@ -120,10 +135,11 @@ async function optimize() {
   submitting.value = true
   try {
     const mode = inferredMode()
-    const promptImages = mode === 'r2v'
+    const promptImages = mode === 'r2v' || mode.endsWith('_ref')
       ? referenceImages.value
-      : [firstFrame.value, lastFrame.value].filter(Boolean) as Asset[]
+      : [] as Asset[]
     await createTask('prompt.optimize', { mode: inferredMode(), prompt: prompt.value, duration: duration.value,
+      first_frame: !!firstFrame.value, last_frame: !!lastFrame.value,
       ref_images: promptImages.map(x => ({name:x.name,note:x.kind})),
       ref_videos: referenceVideos.value.map(x => ({name:x.name,note:x.kind,use_audio:true})),
       ref_audios: referenceAudios.value.map(x => ({name:x.name,note:x.kind})),
@@ -132,8 +148,8 @@ async function optimize() {
 }
 function applyOptimized() { if (optimized.value) prompt.value = optimized.value.result.enhanced }
 function inferredMode() {
-  if (firstFrame.value && lastFrame.value) return 'fl2v'
-  if (firstFrame.value) return 'i2v'
+  if (firstFrame.value && lastFrame.value) return referenceImages.value.length ? 'fl2v_ref' : 'fl2v'
+  if (firstFrame.value) return referenceImages.value.length ? 'i2v_ref' : 'i2v'
   if (lastFrame.value) return 'l2v'
   if (referenceAssets.value.length) return 'r2v'
   return project.value?.kind === 'reference' ? 'r2v' : 't2v'
@@ -161,20 +177,46 @@ async function upload(event: Event) {
   try {
     for (const file of [...input.files]) {
       const data = new FormData(); data.append('file', file); data.append('kind', uploadKind.value)
-      await api(`/api/v2/projects/${projectId.value}/assets`, { method: 'POST', body: data })
+      // upload() opts out of the 2-minute watchdog: large media must not abort.
+      await uploadFile(`/api/v2/projects/${projectId.value}/assets`, data)
     }
     await load(true)
-  } catch (e: any) { error.value = e.message }
+  } catch (e) { error.value = errorMessage(e) || '上传失败' }
   finally { uploading.value = false; input.value = '' }
 }
 async function saveTimeline() {
   if (!timeline.value) return
   savingTimeline.value = true
+  error.value = ''
   try {
-    project.value!.timeline = await patch<Timeline>(`/api/v2/projects/${projectId.value}/timeline`, timeline.value)
-  } catch (e: any) { error.value = e.message }
+    const next = serializeTimeline(timeline.value)
+    project.value!.timeline = normalizeTimeline(await patch<Timeline>(`/api/v2/projects/${projectId.value}/timeline`, next))
+    timeline.value.bgm = next.bgm
+    timeline.value.subtitle = next.subtitle
+    savedTimeline.value = timelineSnapshot(project.value!.timeline)
+    timelineDirty.value = isTimelineDirty(timeline.value, savedTimeline.value)
+    error.value = ''
+  } catch (e) { error.value = errorMessage(e) || '时间线保存失败' }
   finally { savingTimeline.value = false }
 }
+/**
+ * A project freezes its config at creation time (that is what keeps old works
+ * reproducible), so global settings changes never reach it implicitly. This is
+ * the explicit opt-in re-adoption.
+ */
+async function revertToDefaults() {
+  const ok = window.confirm('用你当前的全局默认值替换这个作品的创作参数？已生成的镜头和视频不会改变。')
+  if (!ok) return
+  revertingDefaults.value = true
+  error.value = ''
+  try {
+    await post<Project>(`/api/v2/projects/${projectId.value}/config/revert-defaults`)
+    initialized.value = false
+    await load()
+  } catch (e) { error.value = errorMessage(e) || '同步全局默认值失败' }
+  finally { revertingDefaults.value = false }
+}
+
 function moveClip(index: number, delta: number) {
   const clips = timeline.value?.clips
   if (!clips) return
@@ -185,7 +227,10 @@ function moveClip(index: number, delta: number) {
 function assetFor(id: string) { return assets.value.find(x => x.id === id) }
 async function rename() {
   const name = window.prompt('作品名称', project.value?.name || '')
-  if (name?.trim()) { project.value = {...project.value!, ...(await patch<Project>(`/api/v2/projects/${projectId.value}`, {name}))} }
+  if (!name?.trim()) return
+  try {
+    project.value = {...project.value!, ...(await patch<Project>(`/api/v2/projects/${projectId.value}`, { name: name.trim() }))}
+  } catch (e) { error.value = errorMessage(e) || '重命名失败' }
 }
 onMounted(async () => {
   await load()
@@ -193,11 +238,52 @@ onMounted(async () => {
   if (!taskStore.connected && !taskStore.stream) {
     taskStore.connect()
   } else {
-    await taskStore.refresh()
+    await taskStore.refresh().catch(() => undefined)
   }
-  refreshTimer = window.setInterval(() => load(true), 6000)
+  refreshTimer = window.setInterval(() => {
+    // A backgrounded tab has no visible progress to refresh.
+    if (!document.hidden) load(true)
+  }, 6000)
 })
-onBeforeUnmount(() => clearInterval(refreshTimer))
+// Track unsaved timeline edits: any deviation from the last snapshot (server or
+// just-saved) marks the workspace dirty so polling cannot roll it back and the
+// user gets warned before leaving.
+watch(timeline, () => {
+  timelineDirty.value = isTimelineDirty(timeline.value, savedTimeline.value)
+}, { deep: true })
+
+function warnOnUnload(event: BeforeUnloadEvent) {
+  if (!timelineDirty.value) return
+  event.preventDefault()
+  event.returnValue = ''
+}
+watch(timelineDirty, (dirty) => {
+  window.removeEventListener('beforeunload', warnOnUnload)
+  if (dirty) window.addEventListener('beforeunload', warnOnUnload)
+})
+
+// beforeunload only covers closing/reloading the tab. In-app navigation (top
+// bar, 查看项目, browser back) never fires it, so switching projects silently
+// discarded unsaved timeline work.
+onBeforeRouteLeave(async () => {
+  if (!timelineDirty.value) return true
+  const ok = window.confirm('时间线有未保存的修改，离开后会丢失。确定要离开吗？')
+  if (!ok) return false
+  timelineDirty.value = false
+  return true
+})
+
+// Switching projects must never inherit the previous project's dirty flag.
+watch(projectId, () => {
+  timelineDirty.value = false
+  savedTimeline.value = 'null'
+  initialized.value = false
+})
+
+onBeforeUnmount(() => {
+  clearInterval(refreshTimer)
+  window.removeEventListener('beforeunload', warnOnUnload)
+})
 watch(() => taskStore.ordered.map(x => `${x.id}:${x.status}`).join('|'), () => {
   if (projectTasks.value.some(x => x.status === 'succeeded')) load(true)
 })
@@ -211,6 +297,7 @@ watch(() => taskStore.ordered.map(x => `${x.id}:${x.status}`).join('|'), () => {
       <div class="project-identity"><span class="eyebrow">{{ project.kind.replace('_',' ') }}</span><h1 @dblclick="rename">{{ project.name }}</h1></div>
       <div class="project-status"><span v-if="activeTask" class="status-chip active"><i class="spinner" />{{ activeTask.message }}</span><span v-else class="status-chip">{{ project.status }}</span></div>
     </header>
+    <div v-if="project.story_error" class="workspace-error" role="alert"><b>故事数据读取失败</b><span>{{ project.story_error }}。为避免误判，页面没有把"加载失败"显示成"还没有内容"，请先不要重新分析故事。</span><button @click="load()">重新读取</button></div>
     <nav class="workspace-tabs">
       <button :class="{active:tab==='create'}" @click="tab='create'">创作</button>
       <button :class="{active:tab==='assets'}" @click="tab='assets'">素材 <span>{{ assets.length }}</span></button>
@@ -233,9 +320,11 @@ watch(() => taskStore.ordered.map(x => `${x.id}:${x.status}`).join('|'), () => {
       </div>
       <aside class="inspector panel"><span class="eyebrow">SHOT SETTINGS</span><h2>镜头设置</h2>
         <label>画幅与分辨率<select v-model="resolution"><option value="1152x640">电影横屏 · 1152×640</option><option value="1920x1080">高清横屏 · 1920×1080</option><option value="720x1280">竖屏短视频 · 720×1280</option><option value="864x480">快速预览 · 864×480</option></select></label>
-        <label>镜头时长 <b>{{ duration }} 秒</b><input v-model.number="duration" type="range" :min="durationMin" :max="durationMax"></label>
-        <details class="advanced"><summary>高级参数</summary><label>采样步数<input v-model.number="steps" type="number" min="1" max="100"></label><label>随机种子<input v-model="seed"></label><p>除非需要复现画面，否则保持 random。</p></details>
-        <div class="preflight"><b>{{ preflightIssues.length ? '需要处理后才能生成' : 'H3 提交检查已通过' }}</b><ul v-if="preflightIssues.length"><li v-for="issue in preflightIssues" :key="issue">{{ issue }}</li></ul><ul v-else><li>{{ modeLabel }}，时长 {{ duration }} 秒</li><li>参考图 {{ referenceImages.length }}/9 · 视频 {{ referenceVideos.length }}/3 · 音频 {{ referenceAudios.length }}/3</li><li>生成时会保存完整请求与参考素材关系</li></ul></div>
+        <label>镜头时长 <b>{{ duration }} 秒</b><input v-model.number="duration" type="range" :min="durationMin" :max="durationMax" step="0.1"></label>
+        <details class="advanced"><summary>高级参数</summary><label>采样步数<input v-model.number="steps" type="number" min="1" max="100"></label><label>随机种子<input v-model="seed"></label><p>除非需要复现画面，否则保持 random。</p>
+          <button class="secondary wide" :disabled="revertingDefaults" title="用当前全局配置刷新这个作品冻结的创作参数" @click="revertToDefaults">{{ revertingDefaults ? '正在同步…' : '采用当前全局默认值' }}</button>
+          <small class="leave-note">作品创建时会冻结一份配置以保证可复现；改了全局设置后需要在这里显式同步。</small></details>
+        <div class="preflight"><b>{{ preflightIssues.length ? '需要处理后才能生成' : 'H3 提交检查已通过' }}</b><ul v-if="preflightIssues.length"><li v-for="issue in preflightIssues" :key="issue">{{ issue }}</li></ul><ul v-else><li>{{ modeLabel }}，时长 {{ duration }} 秒</li><li>参考图 {{ referenceImages.length }}/{{ referenceLimits.max_images }} · 视频 {{ referenceVideos.length }}/{{ referenceLimits.max_videos }} · 音频 {{ referenceAudios.length }}/{{ referenceLimits.max_audios }}</li><li>生成时会保存完整请求与参考素材关系</li></ul></div>
         <button class="primary generate" :disabled="!!activeTask || submitting || !prompt.trim() || !!preflightIssues.length" @click="generate">{{ activeTask ? '项目正在处理中' : submitting ? '正在提交…' : preflightIssues.length ? '请先修正素材组合' : '生成这个镜头' }}</button><small class="leave-note">提交后可以离开页面，任务会在后台继续。</small>
       </aside>
     </section>
@@ -247,14 +336,14 @@ watch(() => taskStore.ordered.map(x => `${x.id}:${x.status}`).join('|'), () => {
       <div v-else class="asset-grid"><article v-for="asset in assets" :key="asset.id"><div class="asset-preview"><video v-if="asset.mime_type.startsWith('video/')" :src="asset.url" controls preload="metadata"/><img v-else-if="asset.mime_type.startsWith('image/')" :src="asset.url"><div v-else class="file-icon">♫</div></div><span class="status-chip">{{ asset.kind }}</span><b>{{ asset.name }}</b><small v-if="asset.metadata.upload_warning" class="warn">{{ asset.metadata.upload_warning }}</small></article></div>
     </section>
 
-    <section v-if="tab==='timeline'" class="timeline-page page-inner"><div class="section-head"><div><span class="eyebrow">EDIT & ASSEMBLE</span><h2>镜头时间线</h2><p>拖动顺序前可使用箭头调整；修改采用版本保护，不会覆盖其他页面。</p></div><button class="primary" :disabled="savingTimeline" @click="saveTimeline">{{ savingTimeline ? '保存中…' : '保存时间线' }}</button></div>
+    <section v-if="tab==='timeline'" class="timeline-page page-inner"><div class="section-head"><div><span class="eyebrow">EDIT & ASSEMBLE</span><h2>镜头时间线</h2><p>拖动顺序前可使用箭头调整；修改采用版本保护，不会覆盖其他页面。</p></div><span v-if="timelineDirty" class="status-chip active">时间线有未保存修改</span><button class="primary" :disabled="savingTimeline" @click="saveTimeline">{{ savingTimeline ? '保存中…' : timelineDirty ? '保存时间线' : '已保存' }}</button></div>
       <div v-if="!timeline?.clips?.length" class="empty"><span>▱</span><b>时间线上还没有镜头</b><small>生成镜头后会自动加入；历史素材也可以在后续版本中添加。</small></div>
       <div v-else class="timeline"><article v-for="(clip,index) in timeline.clips" :key="clip.id" class="timeline-clip"><div class="clip-order">{{ String(index+1).padStart(2,'0') }}</div><video v-if="assetFor(clip.asset_id)" :src="assetFor(clip.asset_id)?.url" muted preload="metadata"/><div class="clip-info"><b>{{ clip.name || assetFor(clip.asset_id)?.name }}</b><small>{{ Number((clip.out || 0) - (clip.in || 0)).toFixed(1) }} 秒</small><div><label>音量 <input v-model.number="clip.gain" type="range" min="0" max="2" step="0.1"></label><label>转场 <select v-model="clip.transition"><option value="cut">直接切换</option><option value="fade">淡化</option><option value="black">黑场</option></select></label></div></div><div class="clip-actions"><button :disabled="index===0" @click="moveClip(index,-1)">←</button><button :disabled="index===timeline.clips.length-1" @click="moveClip(index,1)">→</button></div></article></div>
       <div v-if="timeline?.clips?.length" class="timeline-mix panel">
-        <label>背景音乐<select v-model="timeline.bgm.asset_id"><option :value="undefined">不使用背景音乐</option><option v-for="audio in audios" :key="audio.id" :value="audio.id">{{ audio.name }}</option></select></label>
+        <label>背景音乐<select v-model="timeline.bgm.asset_id"><option value="">不使用背景音乐</option><option v-for="audio in audios" :key="audio.id" :value="audio.id">{{ audio.name }}</option></select></label>
         <label v-if="timeline.bgm?.asset_id">音乐音量 <b>{{ Math.round((timeline.bgm.gain ?? .25) * 100) }}%</b><input v-model.number="timeline.bgm.gain" type="range" min="0" max="1" step="0.05"></label>
         <label class="check-line"><input v-model="timeline.subtitle.enabled" type="checkbox"> 启用字幕</label>
-        <label v-if="timeline.subtitle.enabled">字幕文件<select v-model="timeline.subtitle.asset_id"><option :value="undefined">请选择 SRT</option><option v-for="subtitle in subtitles" :key="subtitle.id" :value="subtitle.id">{{ subtitle.name }}</option></select></label>
+        <label v-if="timeline.subtitle.enabled">字幕文件<select v-model="timeline.subtitle.asset_id"><option value="">请选择 SRT</option><option v-for="subtitle in subtitles" :key="subtitle.id" :value="subtitle.id">{{ subtitle.name }}</option></select></label>
         <label v-if="timeline.subtitle.enabled" class="check-line"><input v-model="timeline.subtitle.burn_in" type="checkbox"> 烧录到画面</label>
       </div>
       <div v-if="timeline?.clips?.length" class="render-actions"><div><b>代理预览</b><small>低分辨率快速检查节奏与顺序</small><button class="secondary" @click="createTask('timeline.render',{preview:true})">渲染预览</button></div><div><b>最终成片</b><small>按项目画质合成 MP4</small><button class="primary" @click="createTask('timeline.render',{preview:false})">导出成片</button></div></div>

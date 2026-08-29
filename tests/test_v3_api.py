@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 import threading
@@ -7,6 +8,7 @@ from unittest import mock
 
 from fastapi.testclient import TestClient
 
+import drama
 import studio_store
 from backend import db
 from backend.app import app
@@ -33,6 +35,7 @@ class StudioV3ApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.csrf = response.json()["csrf_token"]
         self.headers = {"X-CSRF-Token": self.csrf}
+        self.user_id = response.json()["user"]["id"]
 
     def tearDown(self):
         self.client_context.__exit__(None, None, None)
@@ -169,6 +172,170 @@ class StudioV3ApiTests(unittest.TestCase):
         self.assertEqual(data["duration"], {"min_seconds": 4.0, "max_seconds": 15.0})
         self.assertEqual(data["modes"]["l2v"]["official_name"], "L2VA")
         self.assertFalse(data["reference_limits"]["audio_only_allowed"])
+
+    def test_timeline_render_fails_loudly_on_a_deleted_subtitle_asset(self):
+        # A3, decided: a dangling subtitle/BGM reference must not quietly produce
+        # a film without them. The renderer refuses and says which part is gone.
+        from backend import render
+        project = self.create_project()
+        uploaded = self.client.post(
+            f"/api/v2/projects/{project['id']}/assets", headers=self.headers,
+            files={"file": ("clip.mp4", b"not really a video", "video/mp4")},
+            data={"kind": "generated_video"},
+        )
+        self.assertEqual(uploaded.status_code, 201, uploaded.text)
+        clip_asset = uploaded.json()["id"]
+        detail = self.client.get(f"/api/v2/projects/{project['id']}").json()
+        patched = self.client.patch(
+            f"/api/v2/projects/{project['id']}/timeline", headers=self.headers,
+            json={"version": detail["timeline"]["version"],
+                  "clips": [{"id": "c1", "asset_id": clip_asset, "name": "镜头一",
+                             "in": 0, "out": 2}],
+                  "subtitle": {"enabled": True, "asset_id": "asset_deleted",
+                               "burn_in": True},
+                  "bgm": {"asset_id": None}, "export": {}},
+        )
+        self.assertEqual(patched.status_code, 200, patched.text)
+        with self.assertRaises(ValueError) as raised:
+            render.render_timeline(project["id"])
+        self.assertIn("字幕", str(raised.exception))
+
+    # ---- story workspace read failures (P0#4) -------------------------------
+    #
+    # "I could not read this" and "there is nothing here yet" look identical to
+    # the browser unless the backend keeps them apart.  A corrupt Bible used to
+    # come back as ``bible: {}``, which the workspace rendered as a confident
+    # empty state inviting the user to re-analyse and overwrite real work.
+
+    LEGACY_ID = "drama_abcd1234"
+
+    def seed_story_workspace(self, bible_text: str | None = None,
+                             remove_bible: bool = False) -> tuple[str, Path]:
+        """Create a story row plus its on-disk workspace, without an LLM."""
+        root = Path(self.tmp.name) / "legacy-projects"
+        workspace = root / self.LEGACY_ID
+        workspace.mkdir(parents=True, exist_ok=True)
+        (workspace / "meta.json").write_text(json.dumps({
+            "id": self.LEGACY_ID, "title": "雨夜便利店", "user_id": self.user_id,
+            "prompt_language": "en", "resolution": [1152, 640], "steps": 12,
+        }), encoding="utf-8")
+        if not remove_bible:
+            (workspace / "bible.json").write_text(
+                bible_text if bible_text is not None else json.dumps(
+                    {"summary": "s", "characters": [{"id": "char_1", "name": "甲"}],
+                     "locations": [], "props": []}),
+                encoding="utf-8")
+        (workspace / "script.json").write_text(
+            json.dumps({"title": "雨夜便利店", "scenes": [], "beats": []}), encoding="utf-8")
+        (workspace / "shots.json").write_text(json.dumps([
+            {"id": "shot_001", "index": 1, "status": "pending", "action": "推近货架"},
+        ]), encoding="utf-8")
+        patch = mock.patch.object(drama, "PROJECTS", str(root))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+        with db.session_scope() as session:
+            session.add(db.StudioProject(
+                id="project_story_read", owner_id=self.user_id, name="雨夜便利店",
+                kind="story", status="ready", legacy_type="drama",
+                legacy_id=self.LEGACY_ID, config_json=db.dumps({}),
+                document_json=db.dumps({"novel": "雨下了一整夜。"})))
+        return "project_story_read", workspace
+
+    def test_unreadable_bible_is_reported_as_a_read_failure(self):
+        project_id, workspace = self.seed_story_workspace(bible_text="{ not json")
+        detail = self.client.get(f"/api/v2/projects/{project_id}")
+        self.assertEqual(detail.status_code, 200, detail.text)
+        body = detail.json()
+        self.assertNotIn("story", body)
+        self.assertIn("story_error", body)
+        self.assertIn("bible.json", body["story_error"])
+
+    def test_missing_bible_is_still_a_legitimately_empty_story(self):
+        project_id, workspace = self.seed_story_workspace(remove_bible=True)
+        body = self.client.get(f"/api/v2/projects/{project_id}").json()
+        self.assertNotIn("story_error", body)
+        self.assertEqual(body["story"]["bible"], {})
+        self.assertEqual(len(body["story"]["shots"]), 1)
+
+    def test_lost_workspace_directory_is_a_read_failure_not_an_empty_project(self):
+        project_id, _workspace = self.seed_story_workspace()
+        patch = mock.patch.object(drama, "PROJECTS",
+                                  str(Path(self.tmp.name) / "nowhere"))
+        patch.start()
+        self.addCleanup(patch.stop)
+        body = self.client.get(f"/api/v2/projects/{project_id}").json()
+        self.assertNotIn("story", body)
+        self.assertIn("故事工作区目录不存在", body["story_error"])
+
+    def test_shot_edit_refuses_to_write_over_an_unreadable_story(self):
+        # The old loaders returned defaults on parse errors, so a write could
+        # silently replace a corrupt-but-recoverable shots.json.
+        project_id, workspace = self.seed_story_workspace(bible_text="{ not json")
+        response = self.client.post(
+            f"/api/v2/projects/{project_id}/shots/shot_001/edit", headers=self.headers,
+            json={"action": "改写后的动作"})
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertIn("bible.json", response.json()["summary"])
+        # The untouched shot list must survive the refused write.
+        shots = json.loads((workspace / "shots.json").read_text(encoding="utf-8"))
+        self.assertEqual(shots[0]["action"], "推近货架")
+
+    def test_shot_keyframes_are_paths_and_are_served_by_index(self):
+        # The legacy runner stores keyframes as project-relative strings, which a
+        # browser cannot resolve from /projects/<id>; the V3 route is the only way
+        # the reference tab can show one. And a view-model shape coming back must
+        # be a 400, not the TypeError os.path.join used to raise.
+        png = bytes.fromhex(
+            "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4"
+            "890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082")
+        project_id, workspace = self.seed_story_workspace()
+        (workspace / "assets").mkdir(exist_ok=True)
+        (workspace / "assets" / "kf_shot_001.png").write_bytes(png)
+
+        saved = self.client.post(
+            f"/api/v2/projects/{project_id}/shots/shot_001/edit", headers=self.headers,
+            json={"keyframes": ["assets/kf_shot_001.png"]})
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertEqual(
+            json.loads((workspace / "shots.json").read_text(encoding="utf-8"))[0]["keyframes"],
+            ["assets/kf_shot_001.png"])
+
+        served = self.client.get(
+            f"/api/v2/projects/{project_id}/shots/shot_001/keyframes/0/file")
+        self.assertEqual(served.status_code, 200, served.text)
+        self.assertEqual(served.content, png)
+        self.assertEqual(self.client.get(
+            f"/api/v2/projects/{project_id}/shots/shot_001/keyframes/7/file").status_code, 404)
+
+        # A structural edit to some *other* field must not discard the frames:
+        # the repair pass rebuilds the shot from script units.
+        renumbered = self.client.post(
+            f"/api/v2/projects/{project_id}/shots/shot_001/edit", headers=self.headers,
+            json={"action": "改成另一个动作"})
+        self.assertEqual(renumbered.status_code, 200, renumbered.text)
+        self.assertEqual(renumbered.json()["shot"]["keyframes"], ["assets/kf_shot_001.png"])
+
+        rejected = self.client.post(
+            f"/api/v2/projects/{project_id}/shots/shot_001/edit", headers=self.headers,
+            json={"keyframes": [{"url": "/api/v2/projects/x/assets/y"}]})
+        self.assertEqual(rejected.status_code, 400, rejected.text)
+        self.assertIn("关键帧", rejected.json()["summary"])
+        # The refused write must not have touched the stored paths.
+        self.assertEqual(
+            json.loads((workspace / "shots.json").read_text(encoding="utf-8"))[0]["keyframes"],
+            ["assets/kf_shot_001.png"])
+
+    def test_healthy_story_workspace_still_reads_and_writes(self):
+        project_id, workspace = self.seed_story_workspace()
+        body = self.client.get(f"/api/v2/projects/{project_id}").json()
+        self.assertNotIn("story_error", body)
+        self.assertEqual(len(body["story"]["bible"]["characters"]), 1)
+        edited = self.client.post(
+            f"/api/v2/projects/{project_id}/shots/shot_001/edit", headers=self.headers,
+            json={"action": "改写后的动作"})
+        self.assertEqual(edited.status_code, 200, edited.text)
+        self.assertIn("改写后的动作", (workspace / "shots.json").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

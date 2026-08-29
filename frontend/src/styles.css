@@ -129,3 +129,9 @@ label { display:block; font-size:12px; color:#b9c0cc; }label>input,label>select,
 .asset-submitted { margin:10px 0; }
 @media (max-width: 720px) { .asset-version-grid { grid-template-columns:1fr 1fr; } }
 .drawer-head-actions { display:flex; gap:8px; }
+
+/* Per-field "stop overriding this" control (A1). Must stay visually quiet so it
+   never competes with the field's own save action. */
+.field-reset { width:auto; margin-top:5px; padding:3px 8px; font-size:10px; border:1px solid var(--line); border-radius:6px; background:none; color:var(--muted); cursor:pointer; justify-self:start; }
+.field-reset:hover { color:var(--text,#fff); border-color:var(--orange); }
+.field-reset:disabled { opacity:.45; cursor:progress; }

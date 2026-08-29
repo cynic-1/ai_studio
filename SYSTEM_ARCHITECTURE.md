@@ -140,6 +140,16 @@ projects/drama_<id>/
 └── final.mp4       合成成片
 ```
 
+`shots.json` 中每个镜头的 `keyframes` 存的是**项目内相对路径字符串**（由
+`drama.upload_shot_keyframe()` 追加，例如 `assets/keyframe_shot_003_1.png`）。浏览器无法
+从 `/projects/<id>` 解析这种相对路径，取图必须走
+`GET /api/v2/projects/{id}/shots/{sid}/keyframes/{index}/file`；写回时 `story_shot_edit`
+会把非路径条目挡成 400，而不是让 `safe_project_path()` 抛 500。
+
+读侧同理：`bible.json` / `shots.json` **不存在** 与 **读不出来** 是两回事。后者由
+`drama.get_project()` 抛 `StoryDataError`，`GET /api/v2/projects/{id}` 返回 `story_error`
+而不返回空 `story`，前端据此显示"读取失败"而不是"还没有内容"（详见 `V3_ARCHITECTURE.md`）。
+
 #### 续写项目
 
 ```text

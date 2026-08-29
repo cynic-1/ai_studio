@@ -13,8 +13,10 @@ class H3CapabilityContractTests(unittest.TestCase):
     def test_mode_inference_covers_last_frame_and_reference_audio(self):
         self.assertEqual(h3.infer_mode(), "t2v")
         self.assertEqual(h3.infer_mode(first_frame=True), "i2v")
+        self.assertEqual(h3.infer_mode(first_frame=True, ref_images=1), "i2v_ref")
         self.assertEqual(h3.infer_mode(last_frame=True), "l2v")
         self.assertEqual(h3.infer_mode(first_frame=True, last_frame=True), "fl2v")
+        self.assertEqual(h3.infer_mode(first_frame=True, last_frame=True, ref_images=1), "fl2v_ref")
         self.assertEqual(h3.infer_mode(ref_images=1, ref_audios=1), "r2v")
 
     def test_official_duration_and_reference_rules_are_executable(self):
@@ -27,6 +29,13 @@ class H3CapabilityContractTests(unittest.TestCase):
             mode="r2v", duration=5, first_frame=True, ref_images=1)
         self.assertFalse(mixed["valid"])
         self.assertIn("mixed_input_modes", [item["code"] for item in mixed["errors"]])
+        hybrid = h3.validate_request(
+            mode="i2v_ref", duration=5, first_frame=True, ref_images=1)
+        self.assertTrue(hybrid["valid"], hybrid)
+        hybrid_audio = h3.validate_request(
+            mode="i2v_ref", duration=5, first_frame=True, ref_images=1, ref_audios=1)
+        self.assertFalse(hybrid_audio["valid"])
+        self.assertIn("hybrid_images_only", [item["code"] for item in hybrid_audio["errors"]])
 
     def test_l2va_fallback_has_final_frame_alignment_and_valid_structure(self):
         result = prompt_enhancer.enhance(
@@ -50,9 +59,24 @@ class H3CapabilityContractTests(unittest.TestCase):
                     ref_images=[f"p{i}.png" for i in range(10)],
                 )
 
+    def test_i2v_reference_hybrid_wires_refs_into_fl2va_node(self):
+        with mock.patch.object(cc, "h3_config", return_value={}):
+            graph = cc.build_t2v_graph(
+                "prompt", 1152, 640, 5, 42, 12,
+                first_frame="first.png", reference_images=["identity.png"],
+            )
+            self.assertEqual(graph["20"]["class_type"], "MiniMaxH3ImageToVideo")
+            self.assertEqual(graph["20"]["inputs"]["first_frame"], ["5", 0])
+            self.assertEqual(graph["20"]["inputs"]["ref_images.ref_image_0"], ["41", 0])
+
     def test_schema_accepts_four_seconds_and_rejects_invalid_mode_inputs(self):
         valid = VideoGenerateInput(prompt="test", duration=4)
         self.assertEqual(valid.duration, 4)
+        hybrid = VideoGenerateInput(
+            mode="i2v_ref", prompt="test", duration=4, first_frame="first.png",
+            ref_images=["identity.png"],
+        )
+        self.assertEqual(hybrid.mode, "i2v_ref")
         with self.assertRaises(ValidationError):
             VideoGenerateInput(mode="l2v", prompt="test", duration=4)
         with self.assertRaises(ValidationError):

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted } from 'vue'
+import { onBeforeUnmount, onMounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import TaskCenter from './components/TaskCenter.vue'
 import { useSessionStore } from './stores/session'
@@ -10,10 +10,20 @@ const tasks = useTaskStore()
 const route = useRoute()
 const router = useRouter()
 
+// The task stream must follow the session, not the mount: a login on /login
+// happens long after this component mounted, and a session that expires in the
+// background must stop the stream instead of retrying a 401 forever.
+watch(() => session.user?.id, (userId, previous) => {
+  if (userId === previous) return
+  if (userId) tasks.connect()
+  else tasks.disconnect()
+})
+
 onMounted(async () => {
   if (!session.ready) await session.restore()
-  if (session.user) tasks.connect()
+  if (session.user && !tasks.connected && !tasks.stream) tasks.connect()
 })
+onBeforeUnmount(() => tasks.disconnect())
 async function logout() {
   try { await session.logout() } catch { /* 本地状态仍会清理 */ } finally { tasks.disconnect(); router.push('/login') }
 }

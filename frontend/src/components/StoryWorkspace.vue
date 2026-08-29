@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import { api, patch, post } from '../api'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { api, errorMessage, patch, post, upload } from '../api'
 import { useTaskStore } from '../stores/tasks'
+import { releaseFocusTrap, trapFocus } from '../modalFocus'
 import type { Project, StudioTask } from '../types'
 
 const props = defineProps<{ project: Project; activeTask?: StudioTask | null }>()
@@ -17,6 +18,8 @@ const styleString = ref('')
 const contentMode = ref('normal')
 const outputResolution = ref('1152x640')
 const resolutionTouched = ref(false)
+const outputSteps = ref(12)
+const stepsTouched = ref(false)
 const resolutionOptions = [
   { value: '1920x1080', label: '超高清横屏 · 1920×1080' },
   { value: '1152x640', label: '电影横屏 · 1152×640' },
@@ -65,6 +68,15 @@ function projectResolution() {
 
 const resolutionDirty = computed(() => outputResolution.value !== projectResolution())
 
+function projectSteps() {
+  const meta = (props.project.story as any)?.meta || {}
+  const configured = (props.project.config as any)?.creative?.default_steps
+  return Number(meta.steps ?? configured ?? 12)
+}
+
+const stepsDirty = computed(() => Number(outputSteps.value) !== projectSteps())
+const renderSettingsDirty = computed(() => resolutionDirty.value || stepsDirty.value)
+
 // Pagination for world stage
 const charPage = ref(0)
 const locPage = ref(0)
@@ -75,6 +87,13 @@ const PAGE_SIZE = 6
 const expandedCards = ref<Set<string>>(new Set())
 
 const structuredFields = ['action','camera','duration','story_en','visual_en','psychology_en','dialogue_direction_en','director_notes','eyelines'] as const
+const fieldLabels: Record<string, string> = {
+  action: '动作 / Action', camera: '机位与运镜 / Camera', duration: '时长（秒）/ Duration',
+  story_en: '剧情梗概（英）/ Story EN', visual_en: '画面描述（英）/ Visual EN',
+  psychology_en: '心理活动（英）/ Psychology EN',
+  dialogue_direction_en: '对白指导（英）/ Dialogue EN',
+  director_notes: '导演备注 / Director Notes', eyelines: '视线关系 / Eyelines',
+}
 const structuredDirty = computed(() => JSON.stringify(structuredForm.value) !== JSON.stringify(structuredOriginal.value))
 
 // Asset generation updates the legacy story Bible on disk.  Prefer the
@@ -83,6 +102,12 @@ const structuredDirty = computed(() => JSON.stringify(structuredForm.value) !== 
 const bible = computed(() => (props.project.story as any)?.bible || (props.project.document as any)?.bible || {})
 const script = computed(() => (props.project.story as any)?.script || (props.project.document as any)?.script || {})
 const shots = computed(() => (props.project.story as any)?.shots || (props.project.document as any)?.shots || [])
+const anchorStats = computed(() => {
+  const ready = shots.value.filter((shot: any) =>
+    shot.anchor_keyframe?.local && (shot.anchor_keyframe?.status || 'ready') === 'ready' &&
+    (shot.anchor_keyframe?.qa?.status || '') === 'passed').length
+  return { ready, total: shots.value.length, missing: Math.max(0, shots.value.length - ready) }
+})
 // V3 stores generated shot clips as `generated_video`; older UI code looked
 // for `shot_video`, and the shot ID is persisted in provenance rather than
 // metadata.  Accept both shapes so already-generated clips remain playable.
@@ -96,16 +121,31 @@ const shotVideos = computed(() => {
     return !!shotId && statusByShot.get(shotId) === 'done'
   })
 })
+// `videoFor()` used to scan the whole asset list 2-3 times per shot card, which
+// is O(shots x videos) on every re-render of a 12-shot page.
+const videoByShot = computed(() => {
+  const map = new Map<string, any>()
+  for (const video of shotVideos.value) {
+    const shotId = video.provenance?.legacy_shot_id || video.metadata?.shot_id
+    if (shotId && !map.has(shotId)) map.set(shotId, video)
+  }
+  return map
+})
 const finalShotVideos = computed(() => shotVideos.value.filter((asset: any) => {
   const provenanceStage = asset.provenance?.quality_stage
   const metadataStage = asset.metadata?.quality_stage
-  return asset.kind !== 'shot_preview' && provenanceStage !== 'draft' && metadataStage !== 'draft'
+  return provenanceStage !== 'draft' && metadataStage !== 'draft'
 }))
-const finalTask = computed(() => (props.project.tasks || []).find((t: any) => t.operation === 'timeline.render' && t.status === 'succeeded'))
+// `tasks` arrives newest-first. A proxy preview must not be mistaken for the
+// finished film: it used to hide the 「合成成片」 button permanently.
+const renderTasks = computed(() => (props.project.tasks || [])
+  .filter((t: any) => t.operation === 'timeline.render' && t.status === 'succeeded'))
+const finalTask = computed(() => renderTasks.value.find((t: any) => !t.result?.preview) || null)
+const previewTask = computed(() => renderTasks.value.find((t: any) => t.result?.preview) || null)
 const videoSettings = computed(() => {
   const meta = (props.project.story as any)?.meta || {}
-  const resolution = Array.isArray(meta.resolution) ? meta.resolution.join('×') : '864×480'
-  return `${resolution} / ${meta.steps || 15} 步`
+  const resolution = Array.isArray(meta.resolution) ? meta.resolution.join('×') : '1152×640'
+  return `${resolution} / ${meta.steps || 12} 步`
 })
 
 const stages = computed(() => ({
@@ -114,6 +154,11 @@ const stages = computed(() => ({
   shots: { ready: !!shots.value.length },
   film: { ready: !!finalTask.value },
 }))
+
+// The backend reports an unreadable Bible via ``story_error`` and simply omits
+// ``story``. Without this the workspace rendered confident "nothing yet" empty
+// states and invited the user to re-analyse and overwrite real work.
+const storyUnavailable = computed(() => Boolean(props.project.story_error))
 
 const reviews = ref<Record<string, { confirmed: boolean }>>({})
 
@@ -128,6 +173,32 @@ function isVisualCharacter(character: any) {
 
 const visualCharacters = computed(() => (bible.value?.characters || []).filter(isVisualCharacter))
 const voiceCharacters = computed(() => (bible.value?.characters || []).filter((item: any) => !isVisualCharacter(item)))
+const assetStats = computed(() => {
+  const entries = [
+    ...visualCharacters.value,
+    ...(bible.value?.locations || []),
+    ...(bible.value?.props || []),
+  ]
+  const ready = entries.filter((item: any) => item.asset?.file || item.asset?.local).length
+  return { ready, total: entries.length, missing: Math.max(0, entries.length - ready) }
+})
+
+// 状态徽标以前每张卡片调用 assetStatus() 两次（class + label）；这里按 id 预算一次。
+const assetStatusById = computed(() => {
+  const map = new Map<string, { label: string; className: string }>()
+  const entries = [
+    ...visualCharacters.value,
+    ...(bible.value?.locations || []),
+    ...(bible.value?.props || []),
+  ]
+  for (const item of entries) {
+    if (item?.id) map.set(item.id, assetStatus(item))
+  }
+  return map
+})
+function statusOf(item: any) {
+  return assetStatusById.value.get(item?.id) || { label: '待生成', className: 'pending' }
+}
 
 // Paginated lists
 const pagedCharacters = computed(() => {
@@ -142,9 +213,18 @@ const pagedProps = computed(() => {
   const p = bible.value?.props || []
   return p.slice(propPage.value * PAGE_SIZE, (propPage.value + 1) * PAGE_SIZE)
 })
+function clampPage(page: { value: number }, totalPages: { value: number }) {
+  if (page.value > 0 && (totalPages.value || 1) <= page.value) page.value = Math.max(0, totalPages.value - 1)
+}
 const charTotalPages = computed(() => Math.ceil(visualCharacters.value.length / PAGE_SIZE))
 const locTotalPages = computed(() => Math.ceil((bible.value?.locations?.length || 0) / PAGE_SIZE))
 const propTotalPages = computed(() => Math.ceil((bible.value?.props?.length || 0) / PAGE_SIZE))
+
+watch([charTotalPages, locTotalPages, propTotalPages], () => {
+  clampPage(charPage, charTotalPages)
+  clampPage(locPage, locTotalPages)
+  clampPage(propPage, propTotalPages)
+})
 
 // Story stats
 const storyStats = computed(() => {
@@ -164,6 +244,9 @@ const extractionSummary = computed(() => {
 
 function assetStatus(item: any) {
   const status = item.asset?.status || item.asset?.generation_status || item.status || ''
+  const qa = item.asset?.qa?.status
+  if (qa === 'failed' || qa === 'stale' || status === 'stale') return { label: '需自动修复', className: 'failed' }
+  if (qa === 'unavailable') return { label: '等待视觉质检', className: 'pending' }
   if (['running', 'pending', 'queued', 'processing'].includes(status)) return { label: '生成中', className: 'running' }
   if (['failed', 'error'].includes(status)) return { label: '生成失败', className: 'failed' }
   if (item.asset?.file || item.asset?.local) return { label: '已生成', className: 'generated' }
@@ -185,27 +268,32 @@ async function saveNovel() {
     style_preset: creative.style_preset || config?.style_preset || storyMeta.style_preset || '2d_comic',
     content_mode: creative.content_mode || config?.content_mode || storyMeta.content_mode || 'normal',
     resolution: outputResolution.value.split('x').map(Number),
+    steps: Number(outputSteps.value),
   }
   if (inputs.style_preset === 'custom' && (creative.style_string || config?.style_string || storyMeta.style_string)) {
     inputs.style_string = creative.style_string || config.style_string || storyMeta.style_string
   }
-  await createTask('story.analyze', inputs)
-  editingNovel.value = false
+  // createTask() swallows failures and returns null; closing the editor on that
+  // path destroyed the user's pasted novel with no message at all.
+  const task = await createTask('story.analyze', inputs)
+  if (task) editingNovel.value = false
 }
 
 async function saveOutputResolution() {
-  if (!props.project.legacy_id || submitting.value || !resolutionDirty.value) return
+  if (!props.project.legacy_id || submitting.value || !renderSettingsDirty.value) return
   submitting.value = true
   errorMsg.value = ''
   try {
     const config = JSON.parse(JSON.stringify(props.project.config || {}))
     config.creative ||= {}
     config.creative.default_resolution = outputResolution.value
+    config.creative.default_steps = Number(outputSteps.value)
     await patch(`/api/v2/projects/${props.project.id}`, { config })
     resolutionTouched.value = false
+    stepsTouched.value = false
     emit('reload')
   } catch (e: any) {
-    showError(e?.message || '保存分辨率失败，请重试')
+    showError(errorMessage(e) || '保存分辨率失败，请重试')
   } finally {
     submitting.value = false
   }
@@ -231,11 +319,7 @@ function confirmStage(s: string) {
 }
 
 function videoFor(shotId: string) {
-  const shot = shots.value.find((item: any) => item.id === shotId)
-  if (!shot || shot.status !== 'done') return undefined
-  return shotVideos.value.find((v: any) =>
-    v.metadata?.shot_id === shotId || v.provenance?.legacy_shot_id === shotId
-  )
+  return videoByShot.value.get(shotId)
 }
 
 function worldImage(item: any, kind: string) {
@@ -251,8 +335,8 @@ function toggleCardExpand(id: string) {
 
 function shotStatusClass(status: string) {
   if (status === 'succeeded' || status === 'done') return 'status-ok'
-  if (status === 'running' || status === 'pending') return 'status-running'
-  if (status === 'failed' || status === 'error' || status === 'stale') return 'status-fail'
+  if (status === 'running' || status === 'pending' || status === 'queued' || status === 'qa_retry') return 'status-running'
+  if (status === 'failed' || status === 'error' || status === 'stale' || status === 'blocked') return 'status-fail'
   return ''
 }
 
@@ -260,25 +344,20 @@ async function analyze() {
   if (!novel.value.trim() || submitting.value) return
   if (!stylePreset.value) { showError('请先选择视觉风格'); return }
   if (stylePreset.value === 'custom' && !styleString.value.trim()) { showError('自定义风格需要填写风格描述'); return }
-  submitting.value = true
-  errorMsg.value = ''
-  try {
-    const inputs: Record<string, any> = {
-      novel: novel.value,
-      style_preset: stylePreset.value,
-      content_mode: contentMode.value,
-      resolution: outputResolution.value.split('x').map(Number),
-    }
-    if (stylePreset.value === 'custom' && styleString.value.trim()) {
-      inputs.style_string = styleString.value.trim()
-    }
-    await post(`/api/v2/projects/${props.project.id}/tasks`, {
-      operation: 'story.analyze',
-      inputs,
-    })
-    emit('reload')
-  } catch (e: any) { showError(e?.message || '分析故事失败，请重试') }
-  finally { submitting.value = false }
+  // createTask() owns submitting / error reporting / store.merge, so this path
+  // now behaves like every other action (the task shows up immediately instead
+  // of only after the next 8s poll).
+  const inputs: Record<string, any> = {
+    novel: novel.value,
+    style_preset: stylePreset.value,
+    content_mode: contentMode.value,
+    resolution: outputResolution.value.split('x').map(Number),
+    steps: Number(outputSteps.value),
+  }
+  if (stylePreset.value === 'custom' && styleString.value.trim()) {
+    inputs.style_string = styleString.value.trim()
+  }
+  await createTask('story.analyze', inputs)
 }
 
 async function createTask(operation: string, inputs: Record<string, any>): Promise<StudioTask | null> {
@@ -294,25 +373,36 @@ async function createTask(operation: string, inputs: Record<string, any>): Promi
     taskStore.drawerOpen = true
     emit('reload')
     return task
-  } catch (e: any) { showError(e?.message || `操作 ${operation} 失败，请重试`) }
+  } catch (e: any) { showError(errorMessage(e) || `操作 ${operation} 失败，请重试`) }
   finally { submitting.value = false }
   return null
 }
 
+/** Bumped when the shot modal closes so an in-flight wait stops polling. */
+let waitEpoch = 0
+const TERMINAL_STATUSES = new Set(['succeeded', 'failed', 'cancelled'])
+
+async function sleep(ms: number) { await new Promise(resolve => window.setTimeout(resolve, ms)) }
+
 async function waitForTask(taskId: string): Promise<StudioTask | null> {
-  const terminal = new Set(['succeeded', 'failed', 'cancelled'])
+  const epoch = waitEpoch
   const deadline = Date.now() + 10 * 60 * 1000
-  while (Date.now() < deadline) {
-    const current = taskStore.tasks.get(taskId)
-    if (current && terminal.has(current.status)) return current
-    await new Promise(resolve => window.setTimeout(resolve, 600))
-    await taskStore.refresh().catch(() => undefined)
+  while (Date.now() < deadline && epoch === waitEpoch) {
+    // Poll just this task instead of re-fetching the full 500-row list every
+    // 600ms for up to ten minutes.
+    const current = await taskStore.poll(taskId)
+    if (epoch !== waitEpoch) break
+    if (current && TERMINAL_STATUSES.has(current.status)) return current
+    await sleep(2500)
   }
   return taskStore.tasks.get(taskId) || null
 }
 
 function openPrompt(shot: any) {
   selectedShot.value = shot
+  // The watcher that re-points the dialog at the reloaded shot keys off this
+  // id; without it the editor kept showing a keyframe that had been deleted.
+  selectedShotId.value = shot.id
   const latestAssistant = [...(shot.prompt_conversation || [])]
     .reverse().find((message: any) => message.role === 'assistant')?.content
   // confirmed_prompt_zh is the exact text submitted by the user. For projects
@@ -390,21 +480,21 @@ async function saveStructuredShot() {
     await post(`/api/v2/projects/${props.project.id}/shots/${selectedShot.value.id}/edit`, patch)
     structuredOriginal.value = { ...structuredForm.value }
     emit('reload')
-  } catch (e: any) { showError(e?.message || '保存结构化修改失败') }
+  } catch (e: any) { showError(errorMessage(e) || '保存结构化修改失败') }
   finally { submitting.value = false }
 }
 
 async function uploadShotKeyframe(file: File) {
   if (!selectedShot.value) return
   submitting.value = true
+  errorMsg.value = ''
   try {
     const fd = new FormData()
     fd.append('file', file)
-    await api(`/api/v2/projects/${props.project.id}/shots/${selectedShot.value.id}/keyframes`, {
-      method: 'POST', body: fd,
-    })
+    await upload(`/api/v2/projects/${props.project.id}/shots/${selectedShot.value.id}/keyframes`, fd)
     emit('reload')
-  } finally { submitting.value = false }
+  } catch (e: any) { showError(errorMessage(e) || '关键帧上传失败') }
+  finally { submitting.value = false }
 }
 
 async function removeShotKeyframe(index: number) {
@@ -412,12 +502,27 @@ async function removeShotKeyframe(index: number) {
   const kfs = [...(selectedShot.value.keyframes || [])]
   kfs.splice(index, 1)
   submitting.value = true
+  errorMsg.value = ''
   try {
     await post(`/api/v2/projects/${props.project.id}/shots/${selectedShot.value.id}/edit`, {
       keyframes: kfs,
     })
     emit('reload')
-  } finally { submitting.value = false }
+  } catch (e: any) { showError(errorMessage(e) || '移除关键帧失败') }
+  finally { submitting.value = false }
+}
+
+function keyframeSrc(shot: any, entry: any, index: number): string {
+  // The legacy runner stores keyframes as project-relative strings; only the V3
+  // route below can turn one into something the browser can actually load.
+  const relative = typeof entry === 'string' ? entry
+    : (entry && (entry.local || entry.file)) || ''
+  if (relative) {
+    return `/api/v2/projects/${props.project.id}/shots/${shot.id}/keyframes/${index}/file`
+      + `?v=${encodeURIComponent(String(relative))}`
+  }
+  if (entry && entry.url) return String(entry.url)
+  return ''
 }
 
 function anchorKeyframeUrl(shot: any) {
@@ -426,7 +531,9 @@ function anchorKeyframeUrl(shot: any) {
 }
 
 function anchorCandidateUrl(shot: any, candidate: any) {
-  return `/api/v2/projects/${props.project.id}/shots/${shot.id}/anchor-keyframe?version=${encodeURIComponent(candidate.cache_key)}&v=${encodeURIComponent(candidate.version || '')}`
+  if (!shot?.id || !candidate?.cache_key) return ''
+  const version = encodeURIComponent(String(candidate.version ?? ''))
+  return `/api/v2/projects/${props.project.id}/shots/${shot.id}/anchor-keyframe?version=${encodeURIComponent(String(candidate.cache_key))}&v=${version}`
 }
 
 async function generateAnchorKeyframe() {
@@ -464,7 +571,7 @@ async function selectAnchorCandidate(candidate: any) {
       anchor_keyframe_versions: result.anchor_keyframe_versions || [],
     }
     emit('reload')
-  } catch (e: any) { showError(e?.message || '切换锚点候选失败') }
+  } catch (e: any) { showError(errorMessage(e) || '切换锚点候选失败') }
   finally { submitting.value = false }
 }
 
@@ -476,7 +583,7 @@ async function openRequest(shot: any) {
   errorMsg.value = ''
   try {
     requestData.value = await api(`/api/v2/projects/${props.project.id}/shots/${shot.id}/request`)
-  } catch (e: any) { showError(e?.message || '无法加载生成请求快照') }
+  } catch (e: any) { showError(errorMessage(e) || '无法加载生成请求快照') }
   finally { requestLoading.value = false }
 }
 
@@ -494,7 +601,7 @@ function openAssetPrompt(kind: string, item: any) {
       assetPromptDraft.value = data?.prompt || ''
       assetReferenceIds.value = (data?.selected_reference_ids || []).slice(0, data?.max_reference_images || 4)
     })
-    .catch((e: any) => { showError(e?.message || '无法加载资产生成请求') })
+    .catch((e: any) => { showError(errorMessage(e) || '无法加载资产生成请求') })
     .finally(() => { assetRequestLoading.value = false })
 }
 
@@ -509,7 +616,7 @@ async function selectAssetVersion(v: any) {
   try {
     await post(`/api/v2/projects/${props.project.id}/story-assets/${selectedAsset.value._kind}/${selectedAsset.value.id}/versions/${encodeURIComponent(v.version)}/select`, {})
     emit('reload')
-  } catch (e: any) { showError(e?.message || '切换版本失败') }
+  } catch (e: any) { showError(errorMessage(e) || '切换版本失败') }
   finally { submitting.value = false }
 }
 
@@ -521,7 +628,7 @@ async function deleteAssetVersion(v: any) {
   try {
     await api(`/api/v2/projects/${props.project.id}/story-assets/${selectedAsset.value._kind}/${selectedAsset.value.id}/versions/${encodeURIComponent(v.version)}`, { method: 'DELETE' })
     emit('reload')
-  } catch (e: any) { showError(e?.message || '删除版本失败') }
+  } catch (e: any) { showError(errorMessage(e) || '删除版本失败') }
   finally { submitting.value = false }
 }
 
@@ -548,7 +655,7 @@ async function regenerateAsset() {
     taskStore.drawerOpen = true
     assetPromptOpen.value = false
     emit('reload')
-  } catch (e: any) { showError(e?.message || '重新生成资产失败') }
+  } catch (e: any) { showError(errorMessage(e) || '重新生成资产失败') }
   finally { submitting.value = false }
 }
 
@@ -558,8 +665,62 @@ function dateLabel(ts: number | string) {
   return new Date(timestamp * 1000).toLocaleString('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 }
 
+// The shot/asset objects held by the modals are snapshots taken when the modal
+// opened. After a reload they must be re-pointed at the fresh data, otherwise
+// the editor keeps showing a deleted keyframe or a superseded anchor image.
+watch(shots, (list) => {
+  if (!selectedShot.value || !selectedShotId.value) return
+  const fresh = list.find((item: any) => item.id === selectedShotId.value)
+  if (fresh) selectedShot.value = fresh
+}, { flush: 'post' })
+
+const bibleBucket: Record<string, string> = { character: 'characters', location: 'locations', prop: 'props' }
+watch(bible, (source: any) => {
+  const asset = selectedAsset.value
+  if (!asset) return
+  const bucket: any[] = source?.[bibleBucket[String(asset._kind)]] || []
+  const fresh = bucket.find((item: any) => item.id === asset.id)
+  if (fresh) selectedAsset.value = { ...fresh, _kind: asset._kind }
+}, { flush: 'post' })
+
+watch(promptOpen, (open) => { if (!open) waitEpoch += 1 })
+
+// @keydown.esc on a plain <div> only fires while focus is inside it, so pressing
+// Esc after clicking the scrim or a button did nothing. Handle it at the
+// document level and close the top-most open dialog.
+function onGlobalKeydown(event: KeyboardEvent) {
+  if (event.key !== 'Escape') return
+  if (assetPromptOpen.value) assetPromptOpen.value = false
+  else if (requestOpen.value) requestOpen.value = false
+  else if (promptOpen.value) promptOpen.value = false
+}
+const shotEditorEl = ref<HTMLElement | null>(null)
+const requestViewerEl = ref<HTMLElement | null>(null)
+const assetEditorEl = ref<HTMLElement | null>(null)
+
+// role="dialog" on its own still lets Tab walk into the page behind the scrim,
+// and closing left focus on whatever the last click had been.
+watch([promptOpen, requestOpen, assetPromptOpen], () => {
+  const open = assetPromptOpen.value ? assetEditorEl.value
+    : requestOpen.value ? requestViewerEl.value
+    : promptOpen.value ? shotEditorEl.value : null
+  if (open) void nextTick(() => trapFocus(open))
+  else releaseFocusTrap()
+})
+
+onMounted(() => document.addEventListener('keydown', onGlobalKeydown))
+onBeforeUnmount(() => {
+  document.removeEventListener('keydown', onGlobalKeydown)
+  releaseFocusTrap()
+})
+
+watch(() => props.project.story_error, (message) => {
+  if (message) showError(`故事数据读取失败：${message}`)
+})
+
 watch(() => props.project, () => {
   if (!resolutionTouched.value) outputResolution.value = projectResolution()
+  if (!stepsTouched.value) outputSteps.value = projectSteps()
   const hasBible = Boolean(bible.value?.characters?.length)
   const hasShots = shots.value.length > 0
   // Advance only when a stage becomes ready for the first time. A normal
@@ -571,14 +732,17 @@ watch(() => props.project, () => {
     stage.value = 'shots'
   }
   previousReadiness.value = { bible: hasBible, shots: hasShots }
-}, { deep: true, immediate: true })
+  // Not `deep`: the parent hands over a brand-new object on every reload, so an
+  // identity watch already covers every real change. Deep-walking a ~1MB
+  // project document every 6s was pure waste.
+}, { immediate: true })
 </script>
 
 <template>
   <div class="story-workspace">
     <!-- Error Toast -->
     <Transition name="toast">
-      <div v-if="errorMsg" class="error-toast" @click="errorMsg = ''">
+      <div v-if="errorMsg" class="error-toast" role="status" aria-live="polite" @click="errorMsg = ''">
         <span class="error-icon">⚠</span>
         <span>{{ errorMsg }}</span>
         <button class="toast-close" @click.stop="errorMsg = ''">×</button>
@@ -640,6 +804,8 @@ watch(() => props.project, () => {
             <select v-model="outputResolution" @change="resolutionTouched = true">
               <option v-for="option in resolutionOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
             </select>
+            <label class="eyebrow story-steps-label">H3 STEPS 采样步数</label>
+            <input v-model.number="outputSteps" type="number" min="1" max="100" step="1" @change="stepsTouched = true">
             <small>低清调试版会按此分辨率自动缩小；正式版使用这里的完整尺寸。</small>
           </div>
         </div>
@@ -670,8 +836,9 @@ watch(() => props.project, () => {
             <select v-model="outputResolution" @change="resolutionTouched = true">
               <option v-for="option in resolutionOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
             </select>
-            <button class="secondary" :disabled="submitting || !resolutionDirty" @click="saveOutputResolution">
-              {{ submitting ? '保存中…' : resolutionDirty ? '应用分辨率' : '已应用' }}
+            <input v-model.number="outputSteps" type="number" min="1" max="100" step="1" @change="stepsTouched = true">
+            <button class="secondary" :disabled="submitting || !renderSettingsDirty" @click="saveOutputResolution">
+              {{ submitting ? '保存中…' : renderSettingsDirty ? '应用成片参数' : '已应用' }}
             </button>
           </div>
         </div>
@@ -730,9 +897,15 @@ watch(() => props.project, () => {
           <h2>角色 · 场景 · 道具</h2>
           <p>确认每个角色和场景的视觉设定。点击卡片可查看和修改生成提示词。</p>
         </div>
-        <button class="primary generate-all-btn" :disabled="submitting || !!activeTask" @click="createTask('asset.generate',{kind:'all'})">
-          {{ submitting ? '⏳ 正在提交…' : '⚡ 一键生成全部资产' }}
-        </button>
+        <div class="section-actions">
+          <span class="asset-progress">图片 {{ assetStats.ready }}/{{ assetStats.total }}</span>
+          <button class="secondary" :disabled="submitting || !!activeTask || !assetStats.missing" @click="createTask('asset.generate',{kind:'all',force:false})">
+            {{ submitting ? '⏳ 正在提交…' : assetStats.missing ? `🖼 生成剩余图片（${assetStats.missing}）` : '✓ 图片已齐' }}
+          </button>
+          <button class="primary generate-all-btn" :disabled="submitting || !!activeTask" @click="createTask('asset.generate',{kind:'all',force:true})">
+            {{ submitting ? '⏳ 正在提交…' : '⚡ 重新生成全部' }}
+          </button>
+        </div>
       </div>
 
       <div class="world-sections">
@@ -751,7 +924,7 @@ watch(() => props.project, () => {
               <div class="world-card-thumb">
                 <img v-if="item.asset?.file || item.asset?.local" :src="worldImage(item, 'character')" :alt="item.name">
                 <div class="world-placeholder" v-else><span>待生成</span></div>
-                <span class="asset-status" :class="assetStatus(item).className">{{ assetStatus(item).label }}</span>
+                <span class="asset-status" :class="statusOf(item).className">{{ statusOf(item).label }}</span>
               </div>
               <div class="world-card-body">
                 <span class="eyebrow">CHARACTER</span>
@@ -794,7 +967,7 @@ watch(() => props.project, () => {
               <div class="world-card-thumb">
                 <img v-if="item.asset?.file || item.asset?.local" :src="worldImage(item, 'location')" :alt="item.name">
                 <div class="world-placeholder" v-else><span>待生成</span></div>
-                <span class="asset-status" :class="assetStatus(item).className">{{ assetStatus(item).label }}</span>
+                <span class="asset-status" :class="statusOf(item).className">{{ statusOf(item).label }}</span>
               </div>
               <div class="world-card-body">
                 <span class="eyebrow">LOCATION</span>
@@ -831,7 +1004,7 @@ watch(() => props.project, () => {
               <div class="world-card-thumb">
                 <img v-if="item.asset?.file || item.asset?.local" :src="worldImage(item, 'prop')" :alt="item.name">
                 <div class="world-placeholder" v-else><span>待生成</span></div>
-                <span class="asset-status" :class="assetStatus(item).className">{{ assetStatus(item).label }}</span>
+                <span class="asset-status" :class="statusOf(item).className">{{ statusOf(item).label }}</span>
               </div>
               <div class="world-card-body">
                 <span class="eyebrow">PROP</span>
@@ -852,7 +1025,10 @@ watch(() => props.project, () => {
           </div>
         </div>
 
-        <div v-if="!bible.characters?.length && !bible.locations?.length && !bible.props?.length" class="empty">
+        <div v-if="storyUnavailable" class="empty" role="alert">
+          <span>⚠</span><b>世界设定读取失败</b><small>{{ props.project.story_error }}</small>
+        </div>
+        <div v-else-if="!bible.characters?.length && !bible.locations?.length && !bible.props?.length" class="empty">
           <span>◇</span><b>还没有角色和场景</b><small>请先完成故事分析。</small>
         </div>
       </div>
@@ -879,20 +1055,34 @@ watch(() => props.project, () => {
       <!-- One-click generate at TOP -->
       <div v-if="shots.length" class="batch-generate-top panel">
         <div class="batch-info">
-          <b>⚡ 两阶段生成</b>
-          <small>先用低清版快速检查提示词和动作，确认后再生成正式高清版。低清版不会进入最终时间线。</small>
+          <b>① 先生成首帧锚点 · {{ anchorStats.ready }}/{{ anchorStats.total }}</b>
+          <small>首帧由图片模型结合分镜、人物和场景资产生成；确认构图后，H3 才开始做 I2V/FL2V 动画。</small>
+        </div>
+        <button class="secondary" :disabled="submitting || !!activeTask" @click="createTask('shots.anchors',{shot_ids:[],force:false})">
+          {{ submitting ? '⏳ 正在提交…' : anchorStats.missing ? '🖼 生成缺失首帧' : '🔄 刷新首帧状态' }}
+        </button>
+      </div>
+
+      <div v-if="shots.length" class="batch-generate-top panel">
+        <div class="batch-info">
+          <b>② 再生成 H3 视频</b>
+          <small>正式版会自动审计并修复失效资产、首帧和下游连续性；无需逐项手工处理。</small>
         </div>
         <div class="batch-quality-actions">
-          <button class="secondary" :disabled="submitting || !!activeTask" @click="createTask('shots.generate',{shot_ids:[],force:true,quality:'draft'})">
+          <button class="secondary" :disabled="submitting || !!activeTask || !!anchorStats.missing" @click="createTask('shots.generate',{shot_ids:[],force:true,quality:'draft'})">
             {{ submitting ? '⏳ 正在提交…' : '⚡ 快速调试版（低清）' }}
           </button>
-          <button class="primary" :disabled="submitting || !!activeTask" @click="createTask('shots.generate',{shot_ids:[],force:false,quality:'final'})">
+          <button class="primary" :disabled="submitting || !!activeTask" @click="createTask('shots.generate',{shot_ids:[],force:true,quality:'final'})">
             {{ submitting ? '⏳ 正在提交…' : '🎬 生成正式版（高清）' }}
           </button>
         </div>
+        <small v-if="anchorStats.missing" class="resolution-note">正式版会自动补齐缺失或未通过质检的锚点。</small>
       </div>
 
-      <div v-if="!shots.length" class="empty">
+      <div v-if="storyUnavailable" class="empty" role="alert">
+        <span>⚠</span><b>分镜读取失败</b><small>{{ props.project.story_error }}</small><small>请先不要点“规划分镜”，以免覆盖尚未读取到的内容。</small>
+      </div>
+      <div v-else-if="!shots.length" class="empty">
         <span>▱</span><b>还没有分镜</b><small>确认故事和角色场景后，点击"规划分镜"。</small>
       </div>
 
@@ -904,13 +1094,14 @@ watch(() => props.project, () => {
           <div class="shot-video">
             <video v-if="videoFor(shot.id)" :src="videoFor(shot.id)?.url" controls preload="metadata"/>
             <div v-else class="shot-pending" :class="shotStatusClass(shot.status)">
-              <span>{{ shot.status==='running' ? '⏳ 处理中' : shot.status==='failed' || shot.status==='error' ? '❌ 失败' : shot.status==='stale' ? '⚠ 需重新生成' : '🎬 未生成' }}</span>
+              <span>{{ shot.status==='qa_retry' ? '🔍 未通过质检，自动重试中' : shot.status==='blocked' ? '⛔ 一致性已阻断' : shot.status==='running' ? '⏳ 处理中' : shot.status==='failed' || shot.status==='error' ? '❌ 失败' : shot.status==='stale' ? '⚠ 自动重建待处理' : '🎬 未生成' }}</span>
             </div>
           </div>
           <div class="shot-copy">
             <div class="shot-head">
               <div class="shot-tags">
-                <span class="status-chip" :class="shotStatusClass(shot.status)">{{ shot.status==='stale' ? '需重新生成' : shot.status || 'pending' }}</span>
+                <span class="status-chip" :class="shotStatusClass(shot.status)">{{ shot.status==='qa_retry' ? '自动质检重试' : shot.status==='blocked' ? '一致性阻断' : shot.status==='stale' ? '自动重建待处理' : shot.status || 'pending' }}</span>
+                <span v-if="shot.video_qa?.status" class="quality-chip">质检 {{ shot.video_qa.status==='passed' ? '通过' : '未通过' }}</span>
                 <span v-if="shot.quality_stage==='draft'" class="quality-chip">低清调试版</span>
                 <span class="split-chip">{{ shot.split_reason === "duration_limit" ? "⏱ 时长续接" : shot.split_reason === "scene_change" ? "🎬 场景切换" : "▶ 开场" }}</span>
               </div>
@@ -963,21 +1154,38 @@ watch(() => props.project, () => {
           <button v-if="stages.film.ready" class="review-confirm" :class="{confirmed:reviews.film?.confirmed}" @click="confirmStage('film')">
             {{ reviews.film?.confirmed ? '✓ 成片已确认' : '确认最终成片' }}
           </button>
-          <button v-if="finalShotVideos.length && !finalTask" class="primary" :disabled="submitting || !!activeTask" @click="createTask('timeline.render',{})">
-            {{ submitting ? '⏳ 合成中…' : '🎞️ 合成成片' }}
+          <!-- A proxy preview used to count as a finished render, which hid this
+               button for good once someone had only checked the rough cut. -->
+          <button v-if="finalShotVideos.length" class="primary" :disabled="submitting || !!activeTask" @click="createTask('timeline.render',{preview:false})">
+            {{ submitting ? '⏳ 合成中…' : finalTask ? '🎞️ 重新合成成片' : '🎞️ 合成成片' }}
           </button>
+        </div>
+      </div>
+
+      <!-- Rough-cut preview, kept separate from the finished film -->
+      <div v-if="previewTask" class="final-player panel preview-player">
+        <div class="final-video-wrap">
+          <video :src="previewTask.result.url" controls preload="metadata"/>
+        </div>
+        <div class="final-info">
+          <div class="final-meta">
+            <b>📺 代理预览（低清）</b>
+            <span class="status-chip">节奏检查用</span>
+          </div>
+          <a class="secondary download-btn" :href="previewTask.result.url" download>⬇ 下载预览</a>
         </div>
       </div>
 
       <!-- Final video player -->
       <div v-if="finalTask" class="final-player panel">
         <div class="final-video-wrap">
-          <video :src="finalTask.result.url" controls autoplay/>
+          <video :src="finalTask.result.url" controls preload="metadata"/>
         </div>
         <div class="final-info">
           <div class="final-meta">
-            <b>{{ finalTask.result.preview ? '📺 代理预览' : '🎬 最终成片' }}</b>
+            <b>🎬 最终成片</b>
             <span class="status-chip status-ok">渲染完成</span>
+            <span v-if="finalTask.result.settings?.crf" class="status-chip">CRF {{ finalTask.result.settings.crf }}</span>
           </div>
           <a class="primary download-btn" :href="finalTask.result.url" download>⬇ 下载视频</a>
         </div>
@@ -1001,6 +1209,9 @@ watch(() => props.project, () => {
       </div>
 
       <!-- Empty state -->
+      <div v-else-if="storyUnavailable" class="empty" role="alert">
+        <span>⚠</span><b>片段数据读取失败</b><small>{{ props.project.story_error }}</small>
+      </div>
       <div v-else class="empty">
         <span>▶</span><b>还没有片段或成片</b><small>请先在「分镜」中生成镜头视频。</small>
         <button v-if="shots.length" class="secondary" @click="stage = 'shots'">前往分镜 →</button>
@@ -1008,8 +1219,8 @@ watch(() => props.project, () => {
     </section>
 
     <!-- ==================== SHOT EDITOR MODAL ==================== -->
-    <div v-if="promptOpen && selectedShot" class="modal-wrap" @click.self="promptOpen=false" @keydown.esc="promptOpen=false">
-      <section class="shot-editor dialog-wide">
+    <div v-if="promptOpen && selectedShot" class="modal-wrap" @click.self="promptOpen=false">
+      <section ref="shotEditorEl" class="shot-editor dialog-wide" role="dialog" aria-modal="true" tabindex="-1" :aria-label="`镜头编辑器 ${selectedShot.id}`">
         <header class="modal-header">
           <div>
             <span class="eyebrow">SHOT EDITOR · 镜头编辑器</span>
@@ -1078,7 +1289,7 @@ watch(() => props.project, () => {
         <div v-else-if="editorTab==='structured'" class="structured-editor">
           <div class="structured-grid">
             <label v-for="f in structuredFields" :key="f" @focusin="focusStructured(f)">
-              <span class="field-label">{{ f }}</span>
+              <span class="field-label">{{ fieldLabels[f] || f }}</span>
               <input v-if="f==='duration'" v-model.number="structuredForm[f]" type="number" step="0.5">
               <textarea v-else v-model="structuredForm[f]" rows="2"/>
             </label>
@@ -1109,15 +1320,16 @@ watch(() => props.project, () => {
               <b>历史候选（点击切换）</b>
               <div class="shot-refs-grid">
                 <button v-for="candidate in selectedShot.anchor_keyframe_versions" :key="candidate.cache_key"
-                        class="anchor-candidate" @click="selectAnchorCandidate(candidate)">
-                  <img :src="anchorCandidateUrl(selectedShot, candidate)">
+                        class="anchor-candidate" :disabled="submitting || !!activeTask" @click="selectAnchorCandidate(candidate)">
+                  <img v-if="anchorCandidateUrl(selectedShot, candidate)" :src="anchorCandidateUrl(selectedShot, candidate)" :alt="`锚点候选 ${candidate.cache_key}`">
+                  <span v-else class="anchor-missing">缺缓存标识</span>
                 </button>
               </div>
             </div>
           </div>
           <div class="shot-refs-grid">
             <div v-for="(kf,i) in (selectedShot.keyframes || [])" :key="i" class="shot-ref-thumb">
-              <img :src="kf.url || kf">
+              <img :src="keyframeSrc(selectedShot, kf, Number(i))" :alt="`关键帧 ${Number(i) + 1}`">
               <button class="ref-remove" @click="removeShotKeyframe(Number(i))">×</button>
             </div>
           </div>
@@ -1132,8 +1344,8 @@ watch(() => props.project, () => {
     </div>
 
     <!-- ==================== REQUEST VIEWER MODAL ==================== -->
-    <div v-if="requestOpen" class="modal-wrap" @click.self="requestOpen=false" @keydown.esc="requestOpen=false">
-      <section class="request-viewer dialog-wide">
+    <div v-if="requestOpen" class="modal-wrap" @click.self="requestOpen=false">
+      <section ref="requestViewerEl" class="request-viewer dialog-wide" role="dialog" aria-modal="true" tabindex="-1" aria-label="完整生成请求">
         <header class="modal-header">
           <div>
             <span class="eyebrow">GENERATION AUDIT</span>
@@ -1168,7 +1380,7 @@ watch(() => props.project, () => {
           </section>
           <section v-if="requestData.anchor_references?.length" class="request-section">
             <h3>锚点生成参考图 · {{ requestData.anchor_references.length }}</h3>
-            <p class="request-help">这些 Production Bible 参考图用于生成当前 I2V 首帧锚点；视频模型最终只接收合成后的这一张首帧。</p>
+            <p class="request-help">这些 Production Bible 参考图参与首帧构图；生成阶段会把首帧作为 Picture 1，并把身份与姿态参考作为额外不可变参考传给 H3。</p>
             <div class="request-refs">
               <article v-for="ref in requestData.anchor_references" :key="`anchor-${ref.index || ref.picture_idx}`">
                 <img v-if="ref.url" :src="ref.url"><b>&lt;Anchor {{ ref.index || ref.picture_idx }}&gt;</b><span>{{ ref.role }} · {{ ref.target_id }}</span><small>{{ ref.file }}</small>
@@ -1181,8 +1393,8 @@ watch(() => props.project, () => {
     </div>
 
     <!-- ==================== ASSET PROMPT EDITOR MODAL ==================== -->
-    <div v-if="assetPromptOpen && selectedAsset" class="modal-wrap" @click.self="assetPromptOpen=false" @keydown.esc="assetPromptOpen=false">
-      <section class="asset-prompt-editor dialog-wide">
+    <div v-if="assetPromptOpen && selectedAsset" class="modal-wrap" @click.self="assetPromptOpen=false">
+      <section ref="assetEditorEl" class="asset-prompt-editor dialog-wide" role="dialog" aria-modal="true" tabindex="-1" :aria-label="`资产生成提示词 ${selectedAsset.name}`">
         <header class="modal-header">
           <div>
             <span class="eyebrow">ASSET GENERATION</span>
@@ -1215,7 +1427,7 @@ watch(() => props.project, () => {
                 <article v-for="version in assetRequestData.versions" :key="version.version" class="asset-version-card" :class="{current: isCurrentAssetVersion(version)}">
                   <a class="asset-version-image" :href="version.url" target="_blank" rel="noopener">
                     <img :src="version.url" :alt="`${assetRequestData.name} 历史版本`">
-                    <span>{{ dateLabel(Number(version.created_at || version.version)) }}</span>
+                    <span>{{ version.created_at ? dateLabel(Number(version.created_at)) : `版本 v${version.version}` }}</span>
                   </a>
                   <div class="asset-version-actions">
                     <button v-if="!isCurrentAssetVersion(version)" class="text-btn" @click="selectAssetVersion(version)">设为当前</button>
@@ -1438,10 +1650,13 @@ watch(() => props.project, () => {
 
 /* ===== Film Stage ===== */
 .final-player { max-width: 960px; margin: 0 auto; }
+/* The rough cut is secondary: keep it visibly smaller than the finished film. */
+.preview-player { max-width: 640px; opacity: .85; }
+.preview-player .final-video-wrap video { max-height: 34vh; }
 .final-video-wrap { background: #000; border-radius: 10px; overflow: hidden; }
 .final-video-wrap video { width: 100%; max-height: 65vh; display: block; }
 .final-info { display: flex; justify-content: space-between; align-items: center; padding: .85rem .25rem 0; }
-.final-meta { display: flex; align-items: center; gap: .6rem; }
+.final-meta { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; }
 .download-btn { text-decoration: none; }
 .film-shots-grid { display: flex; flex-direction: column; gap: 1rem; }
 .film-grid-header b { display: block; margin-bottom: .2rem; }
@@ -1504,7 +1719,9 @@ watch(() => props.project, () => {
 .anchor-candidates > b { display: block; margin-bottom: .45rem; font-size: .82rem; }
 .anchor-candidate { padding: 0; border: 2px solid transparent; border-radius: 7px; overflow: hidden; background: none; cursor: pointer; }
 .anchor-candidate:hover { border-color: var(--accent); }
+.anchor-candidate:disabled { cursor: not-allowed; opacity: .45; }
 .anchor-candidate img { display: block; width: 120px; aspect-ratio: 16/9; object-fit: cover; }
+.anchor-missing { display: grid; place-items: center; width: 120px; aspect-ratio: 16/9; font-size: .7rem; color: rgba(255,255,255,.45); background: rgba(255,255,255,.05); }
 .shot-refs-grid { display: flex; gap: .5rem; flex-wrap: wrap; margin-bottom: 1rem; }
 .shot-ref-thumb { position: relative; width: 80px; height: 80px; border-radius: 6px; overflow: hidden; }
 .shot-ref-thumb img { width: 100%; height: 100%; object-fit: cover; }

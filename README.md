@@ -53,7 +53,7 @@ npm --prefix frontend run build
 - **官方 Skill 提示词优化**：调用 LLM（Anthropic 兼容接口），按 [MiniMax-AI/MiniMax-H3](https://github.com/MiniMax-AI/MiniMax-H3) 仓库中官方 `h3-prompt-writing` skill 的规范，把中文口语化描述改写为专业的 H3 提示词，解决台词、连续性、画质问题：
   - T2VA / I2VA / FL2VA（文生/图生/首尾帧）：`integrated_multimodal_description` + `overall_soundscape` + `non_diegetic_music` 三段式，`[Shot N]` 镜头时间轴、`(S1)` 说话人编号、`<d>[Chinese] 台词</d>` 对白标签、官方运镜词汇表（push in / arc shot / …）
   - Ref2VA（参考生视频）：`subject_definitions` / `summary` / `retention_analysis` / `detailed_description` / `overall_soundscape` / `non_diegetic_music` 六段式，`<Picture i>` / `<Video k>` / `<Audio j>` 引用标签
-- **文生视频**：可选首帧 / 尾帧图，自动切换 I2VA / FL2VA 模式（fl2va int8 权重）
+- **文生 / 图生视频**：可选首帧 / 尾帧图，自动切换 I2VA / FL2VA 模式；新增 `I2VA+Ref` / `FL2VA+Ref` 混合模式，首帧或首尾帧负责构图，额外参考图负责身份与场景一致性，并继续使用 FL2VA Turbo LoRA + Sol-Attn。
 - **参考生视频**：最多 9 张参考图 + 3 段参考视频（可选音轨），提示词输入框上方提供 `<Picture i>` / `<Video k>` 引用标签，点击即插入光标处——锁定角色身份，人物不乱（ref2va int8 权重）
 - **🎭 漫剧工坊**：小说 → 剧本 → 人物资产 → 分镜 → 逐镜头生成 → 合成（含中文字幕烧录）的完整流水线，全剧保持人物 / 环境 / 台词一致：
   - 剧本先拆成有序原子剧情节拍；分镜按对白语速、标点停顿、动作复杂度和安全余量确定性估时
@@ -151,6 +151,12 @@ journalctl --user -u h3-studio -f     # 看日志（server.log 也有）
 | minimax_h3_ref2va_pruned_int8_convrot.safetensors | models/diffusion_models/ |
 | qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors | models/text_encoders/ |
 | minimax_h3_video_vae_fp16.safetensors / minimax_h3_audio_vae_fp32.safetensors | models/vae/ |
+| minimax_h3_fl2v_lightx2v_turbo_4step_v1.0_768p_resized_avg_rank_31_bf16.safetensors | models/loras/ |
+
+当前默认的本地 Turbo 配置是 `1152×640 / 24 fps / 7.3 s / 12 steps / CFG 1 / Euler + bong_tangent`。
+带首帧上传时走 I2VA，并自动挂载 LightX2V LoRA 与 `SolAttnH3(tau=1.3)`；随机批量接口传入同一个
+`seed` 即可锁定整批 seed。首次使用需重启 ComfyUI，让 `h3_bong_tangent_scheduler` 和
+`ComfyUI-SolAttn-H3` 注册节点。
 
 ## 配置
 
@@ -202,12 +208,25 @@ H3_LLM_API_KEY=你的key
 
 ```
 UNETLoader(fl2va/ref2va) + CLIPLoader(qwen3vl-32b, minimax) + VAELoader×2
+   → [FL2VA] LoraLoaderModelOnly(LightX2V) → SolAttnH3(tau=1.3)
    → MiniMaxH3ImageToVideo / MiniMaxH3ReferenceToVideo（prompt + 参考）
-   → SamplerCustomAdvanced(res_multistep, beta, 20 steps)
+   → SamplerCustomAdvanced(euler, bong_tangent, 12 steps, CFG 1)
    → VAEDecode(视频) + VAEDecodeAudio(音频) → CreateVideo(24fps) → SaveVideo
 ```
 
 输出在 ComfyUI 的 `output/video/` 下，文件名前缀 `MiniMax_H3_t2v` / `MiniMax_H3_r2v`。
+
+故事制片链路：
+
+```
+小说文本 → 故事 Bible / 场景剧本 → 人物、场景、道具资产
+       → 原子分镜与对白时间轴 → 首帧锚点（连续尾帧 / 合成关键帧）
+       → H3 I2VA（首帧 + Bible/姿态参考，FL2VA Turbo + Sol-Attn）
+       → 下一镜继承上一镜无损尾帧 → 分镜检查 → 时间线合成最终视频
+```
+
+故事模式采用 I2V-first：有首帧锚点就走 I2V，额外参考图不会再把镜头降级为 R2V；
+没有可用锚点时才使用 R2V 兜底。需要明确首尾构图的镜头可通过通用 H3 面板使用 FL2VA。
 
 ## 文件结构
 

@@ -311,7 +311,9 @@ class DramaTimingTests(unittest.TestCase):
                 "character_ids": ["char_man"], "props": []}
         shot = {**prev, "character_ids": ["char_woman"]}
         self.assertEqual(drama._continuity_boundary_mode(prev, shot), "reframe")
-        self.assertTrue(drama._continuity_identity_boundary(prev, shot))
+        # Coverage changes are not physical exits: they require a bridge anchor,
+        # not a new independent world.
+        self.assertFalse(drama._continuity_identity_boundary(prev, shot))
         self.assertFalse(drama._can_reuse_previous_tail(prev, shot))
 
     def test_adaptive_tail_reuse_requires_same_identity_contract(self):
@@ -363,6 +365,81 @@ class DramaTimingTests(unittest.TestCase):
             self.assertGreaterEqual(peak[0], 2)
         finally:
             drama._ASSET_BATCH_JOBS.pop(job_id, None)
+
+    def test_story_analysis_marks_legacy_parallel_assets_unverified(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(drama, "PROJECTS", tmp):
+            meta = drama.create_project("并发测试", "2d_comic", "")
+            pid = meta["id"]
+            generated_asset = {
+                "source": "gpt-image-2",
+                "file": "h3_frontend/drama_test/char_a.png",
+                "local": "assets/char_a.png",
+                "version": 123.0,
+            }
+            drama._save_bible(pid, {
+                "style": {"preset": "2d_comic", "header": "old"},
+                "characters": [{"id": "char_a", "name": "甲",
+                                "asset": generated_asset}],
+                "locations": [], "props": [],
+            })
+            fresh = {
+                "bible": {
+                    "style": {},
+                    "characters": [{"id": "char_a", "name": "甲",
+                                    "appearance": "adult person",
+                                    "outfit": "plain clothes"}],
+                    "locations": [], "props": [],
+                },
+                "script": {"scenes": [{"id": "scene_1", "location_id": "loc_a",
+                                        "character_ids": ["char_a"], "beats": []}]},
+            }
+            with mock.patch.object(drama.dllm, "generate_bible", return_value=fresh):
+                drama.run_bible(pid, "甲的故事")
+            saved = drama._load_bible(pid)
+            asset = saved["characters"][0]["asset"]
+            self.assertEqual(asset["file"], generated_asset["file"])
+            self.assertEqual(asset["qa"]["status"], "stale")
+
+    def test_contract_hash_keeps_only_matching_asset(self):
+        bible = {
+            "style": {"header": "2D comic."},
+            "characters": [{"id": "char_a", "name": "甲", "appearance": "short black hair",
+                            "outfit": "blue jacket", "asset": {"file": "a.png"}}],
+            "locations": [], "props": [],
+        }
+        drama._ensure_bible_contracts(bible)
+        entry = bible["characters"][0]
+        entry["asset"].update({"spec_hash": entry["_consistency"]["spec_hash"],
+                                "qa": {"status": "passed"}})
+        self.assertTrue(drama._asset_ready_for_contract(entry))
+        entry["outfit"] = "white shirt"
+        drama._ensure_bible_contracts(bible)
+        self.assertFalse(drama._asset_ready_for_contract(entry))
+        self.assertEqual(entry["asset"]["qa"]["status"], "stale")
+
+    def test_scene_state_treats_coverage_change_as_continuous(self):
+        bible = {"characters": [{"id": "char_a", "name": "甲"},
+                                {"id": "char_b", "name": "乙"}]}
+        script = {"scenes": [{"id": "scene_1", "location_id": "loc_a",
+                               "character_ids": ["char_a", "char_b"]}]}
+        shots = [
+            {"id": "shot_001", "index": 0, "scene_id": "scene_1", "location_id": "loc_a",
+             "character_ids": ["char_a", "char_b"], "props": [], "camera": "medium shot"},
+            {"id": "shot_002", "index": 1, "scene_id": "scene_1", "location_id": "loc_a",
+             "character_ids": ["char_b"], "props": [], "camera": "close-up"},
+        ]
+        drama._scene_states(bible, script, shots)
+        self.assertEqual(shots[0]["scene_state_after"]["present_character_ids"], ["char_a", "char_b"])
+        self.assertEqual(shots[1]["scene_state_before"]["present_character_ids"], ["char_a", "char_b"])
+        self.assertEqual(drama._continuity_boundary_mode(
+            {**shots[0], "last_frame": "last.png"}, shots[1]), "reframe")
+
+    def test_prompt_guard_rejects_invented_wardrobe(self):
+        bible = {"characters": [{"id": "char_a", "appearance": "adult woman",
+                                "outfit": "white blouse and grey skirt"}]}
+        shot = {"character_ids": ["char_a"]}
+        self.assertFalse(drama._prompt_identity_safe(bible, shot, "She wears a blue hoodie."))
+        self.assertTrue(drama._prompt_identity_safe(bible, shot, "She turns toward the door."))
 
     def test_voice_only_character_is_not_a_visual_asset_target(self):
         voice = {

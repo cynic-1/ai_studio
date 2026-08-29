@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { api, post } from '../api'
+import { api, del, errorMessage, post } from '../api'
 import type { Project, ProjectKind } from '../types'
 
 const router = useRouter()
@@ -14,6 +14,7 @@ const creating = ref(false)
 const error = ref('')
 const loadError = ref('')
 const deleteTarget = ref<Project | null>(null)
+const deleteError = ref('')
 const deleting = ref(false)
 
 const templates: Array<{kind: ProjectKind; icon: string; title: string; kicker: string; desc: string; result: string}> = [
@@ -32,8 +33,20 @@ function coverIsVideo(project: Project) {
 function coverIsImage(project: Project) {
   return Boolean(project.cover_url && project.cover_mime_type?.startsWith('image/'))
 }
+/** CSS url() is not HTML: a cover URL containing ) or a quote would break out
+ * of the declaration. Quote-escape it even though the value is server-made. */
+function cssUrl(value: string) {
+  return `url("${value.replace(/[\\"'()\s]/g, (c) => '\\' + c)}")`
+}
 function coverStyle(project: Project) {
-  return project.cover_url && !project.cover_mime_type ? { backgroundImage: `url(${project.cover_url})` } : {}
+  return project.cover_url && !project.cover_mime_type
+    ? { backgroundImage: cssUrl(project.cover_url) }
+    : {}
+}
+function dateLabel(seconds: number) {
+  const value = Number(seconds)
+  if (!Number.isFinite(value) || value <= 0) return ''
+  return new Date(value * 1000).toLocaleDateString()
 }
 
 async function load() {
@@ -41,8 +54,8 @@ async function load() {
   try {
     const [p, r] = await Promise.all([api<{projects: Project[]}>('/api/v2/projects'), api('/api/v2/readiness')])
     projects.value = p.projects; readiness.value = r
-  } catch (e: any) {
-    loadError.value = e.message
+  } catch (e) {
+    loadError.value = errorMessage(e) || '无法读取作品列表'
   } finally { loading.value = false }
 }
 function openCreate(template: typeof templates[number]) {
@@ -56,17 +69,17 @@ async function create() {
   try {
     const project = await post<Project>('/api/v2/projects', { name: projectName.value, kind: dialog.value.kind, template: dialog.value.kind })
     router.push(`/projects/${project.id}`)
-  } catch (e: any) { error.value = e.message }
+  } catch (e) { error.value = errorMessage(e) || '创建失败' }
   finally { creating.value = false }
 }
 async function removeProject() {
   if (!deleteTarget.value) return
-  deleting.value = true; error.value = ''
+  deleting.value = true; deleteError.value = ''
   try {
-    await api(`/api/v2/projects/${deleteTarget.value.id}`, { method: 'DELETE' })
+    await del(`/api/v2/projects/${deleteTarget.value.id}`)
     projects.value = projects.value.filter(x => x.id !== deleteTarget.value?.id)
     deleteTarget.value = null
-  } catch (e: any) { error.value = e.message }
+  } catch (e) { deleteError.value = errorMessage(e) || '删除失败' }
   finally { deleting.value = false }
 }
 onMounted(load)
@@ -96,11 +109,11 @@ onMounted(load)
         <article v-for="project in regularProjects" :key="project.id" class="project-card">
           <button class="project-open" @click="router.push(`/projects/${project.id}`)"><div class="project-cover" :style="coverStyle(project)">
             <video v-if="coverIsVideo(project)" :src="project.cover_url || ''" muted preload="metadata" playsinline />
-            <img v-else-if="coverIsImage(project)" :src="project.cover_url || ''" alt="" />
+            <img v-else-if="coverIsImage(project)" :src="project.cover_url || ''" alt="" @error="($event.target as HTMLImageElement).style.display = 'none'" />
             <span v-else-if="!project.cover_url">{{ project.kind === 'story' ? '▤' : project.kind === 'reference' ? '◈' : '✦' }}</span>
             <div v-if="project.active_task" class="cover-status"><span class="spinner" />{{ project.active_task.message }}</div>
           </div>
-          <div class="project-meta"><b>{{ project.name }}</b><span>{{ new Date(project.updated_at * 1000).toLocaleDateString() }} · {{ project.status }}</span></div></button>
+          <div class="project-meta"><b>{{ project.name }}</b><span>{{ dateLabel(project.updated_at) }} · {{ project.status }}</span></div></button>
           <button class="project-delete" title="删除作品" aria-label="删除作品" @click="deleteTarget=project">删除</button>
         </article>
       </div>
@@ -113,6 +126,6 @@ onMounted(load)
         <button class="primary wide" :disabled="creating || !projectName.trim()">{{ creating ? '正在创建…' : '创建并开始' }}</button>
       </form>
     </div>
-    <div v-if="deleteTarget" class="modal-wrap" @click.self="deleteTarget=null"><section class="dialog"><button class="dialog-close" @click="deleteTarget=null">×</button><span class="eyebrow">DELETE PROJECT</span><h2>删除“{{ deleteTarget.name }}”？</h2><p>作品会立即从列表移除。当前采用可恢复删除，不会立刻清空原始视频和素材文件；有后台任务时系统会阻止删除。</p><div v-if="error" class="inline-error">{{ error }}</div><div class="dialog-actions"><button class="secondary" @click="deleteTarget=null">取消</button><button class="danger-btn" :disabled="deleting" @click="removeProject">{{ deleting ? '正在删除…' : '确认删除作品' }}</button></div></section></div>
+    <div v-if="deleteTarget" class="modal-wrap" @click.self="deleteTarget=null"><section class="dialog"><button class="dialog-close" @click="deleteTarget=null">×</button><span class="eyebrow">DELETE PROJECT</span><h2>删除“{{ deleteTarget.name }}”？</h2><p>作品会立即从列表移除。当前采用可恢复删除，不会立刻清空原始视频和素材文件；有后台任务时系统会阻止删除。</p><div v-if="deleteError" class="inline-error" role="alert">{{ deleteError }}</div><div class="dialog-actions"><button class="secondary" @click="deleteTarget=null">取消</button><button class="danger-btn" :disabled="deleting" @click="removeProject">{{ deleting ? '正在删除…' : '确认删除作品' }}</button></div></section></div>
   </div>
 </template>

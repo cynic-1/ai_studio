@@ -59,5 +59,8 @@ export interface Project {
   timeline?: Timeline
   tasks?: StudioTask[]
   story?: Record<string, any>
+  /** Set by the backend when the legacy story Bible could not be read. The UI
+   *  must surface this instead of rendering an empty-state "nothing yet". */
+  story_error?: string
   active_task?: StudioTask
 }
