@@ -24,3 +24,8 @@ overnight_t2v_queue*_submitted.json
 *.png
 *.jpg
 *.jpeg
+
+# Playwright e2e throwaway workspace and reporter output
+.e2e-tmp/
+frontend/test-results/
+frontend/playwright-report/
