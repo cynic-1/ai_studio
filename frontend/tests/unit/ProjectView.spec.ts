@@ -307,3 +307,61 @@ describe('load failure feedback', () => {
     expect(wrapper.text()).not.toContain('undefined')
   })
 })
+
+describe('字幕上传入口与标签中文化', () => {
+  it('素材页提供「时间线字幕 SRT」并把 accept 限制为 .srt', async () => {
+    const { wrapper, vm } = await mountView()
+    vm.tab = 'assets'
+    await flushPromises()
+    const select = wrapper.findAll('select').find((s: any) =>
+      s.findAll('option').some((o: any) => o.text().includes('时间线字幕')))
+    expect(select).toBeTruthy()
+    vm.uploadKind = 'subtitle'
+    await flushPromises()
+    expect(vm.uploadAccept).toBe('.srt,text/plain')
+    expect(vm.uploadHint).toContain('.srt')
+  })
+
+  it('带着素材页专属 kind 切回创作页时重置为 reference', async () => {
+    const { vm } = await mountView()
+    vm.tab = 'assets'
+    vm.uploadKind = 'subtitle'
+    await flushPromises()
+    vm.tab = 'create'
+    await flushPromises()
+    expect(vm.uploadKind).toBe('reference')
+  })
+
+  it('项目状态与素材类型显示中文标签而不是原始枚举值', async () => {
+    const withVideo = projectFixture({ status: 'needs_assets' } as any)
+    withVideo.assets = [...(withVideo.assets || []), {
+      id: 'asset_v', project_id: 'project_1', kind: 'generated_video', name: 'shot_001_final.mp4',
+      mime_type: 'video/mp4', metadata: {}, provenance: {}, url: '/api/v2/assets/asset_v/file',
+    }]
+    const { wrapper, vm } = await mountView(withVideo)
+    expect(wrapper.text()).toContain('待生成素材')
+    expect(wrapper.text()).not.toContain('needs_assets')
+    vm.tab = 'assets'
+    await flushPromises()
+    expect(wrapper.text()).toContain('镜头视频')
+    expect(wrapper.text()).not.toContain('generated_video')
+  })
+
+  it('只有 timeline.render 才能被叫作“最终成片”', async () => {
+    const { vm } = await mountView()
+    expect(vm.outputLabel({ operation: 'timeline.render', result: { preview: true } }))
+      .toBe('时间线代理预览')
+    expect(vm.outputLabel({ operation: 'timeline.render', result: {} }))
+      .toBe('最终成片')
+    expect(vm.outputLabel({ operation: 'video.generate', result: {} }))
+      .toBe('生成的镜头')
+  })
+
+  it('启用字幕但项目里还没有 SRT 时给出上传指引', async () => {
+    const clean = projectFixture()
+    clean.timeline = { version: 3, clips: [{ id: 'c1', asset_id: 'asset_bgm', name: '镜头一' }],
+      subtitle: { enabled: true }, bgm: {}, export: {} } as any
+    const { wrapper } = await mountView(clean)
+    expect(wrapper.text()).toContain('可在「素材」页上传 SRT')
+  })
+})

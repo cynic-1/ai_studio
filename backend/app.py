@@ -546,6 +546,57 @@ def story_asset_delete_version(project_id: str, kind: str, target_id: str, versi
             "current_version": asset.get("version"), "versions": remaining}
 
 
+def _story_legacy_id(project_id: str, user: dict) -> str:
+    with session_scope() as session:
+        project = visible_project(session, project_id, user)
+        if not project or project.kind != "story" or not project.legacy_id:
+            raise HTTPException(404, "故事项目不存在")
+        return project.legacy_id
+
+
+@app.get("/api/v2/projects/{project_id}/qa-log")
+def project_qa_log(project_id: str, user: User, scope: str | None = None,
+                   target_id: str | None = None, status: str | None = None,
+                   run_id: str | None = None, action: str | None = None,
+                   limit: int = Query(default=200, ge=1, le=1000)):
+    """Durable visual-QA trail: every judge call, prompt correction, budget
+    stop and rescan, newest last. This is the primary bug-hunting surface."""
+    legacy_id = _story_legacy_id(project_id, user)
+    try:
+        result = dr.read_qa_log(legacy_id, scope=scope, target_id=target_id,
+                                status=status, run_id=run_id, action=action,
+                                limit=limit)
+    except ValueError:
+        raise HTTPException(404, "故事项目不存在") from None
+    result["budget"] = {"max_qa_calls_per_run": dr._qa_budget_limit()}
+    try:
+        result["attempts"] = {
+            key: dr._consistency_attempts(key, default)
+            for key, default in (("asset_attempts", 3), ("anchor_attempts", 2),
+                                 ("shot_attempts", 2))
+        }
+    except Exception:
+        result["attempts"] = {}
+    return result
+
+
+@app.get("/api/v2/projects/{project_id}/story-file")
+def story_file(project_id: str, user: User, path: str = Query(min_length=1)):
+    """Serve one file from inside the drama workspace (rejected candidates,
+    QA video clips, frames). Strictly constrained to the project directory."""
+    legacy_id = _story_legacy_id(project_id, user)
+    try:
+        full = dr.safe_project_path(legacy_id, path)
+    except ValueError:
+        raise HTTPException(404, "文件不存在") from None
+    target = Path(full)
+    if not target.is_file():
+        raise HTTPException(404, "文件不存在")
+    return FileResponse(target,
+                        media_type=mimetypes.guess_type(target.name)[0]
+                        or "application/octet-stream")
+
+
 @app.get("/api/v2/projects/{project_id}/shots/{shot_id}/references/{picture_idx}")
 def shot_reference_file(project_id: str, shot_id: str, picture_idx: int, user: User):
     project, story = _story_data(project_id, user)
@@ -848,6 +899,13 @@ async def upload_asset(project_id: str, request: Request, user: User,
         raise ValueError("H3 图片/视频参考只接受图片或视频；音频请选“H3 音频参考”")
     if kind in {"reference_audio", "audio"} and not media_type.startswith("audio/"):
         raise ValueError("该素材用途只接受音频文件")
+    if kind == "subtitle" and not (
+            Path(file.filename or "").suffix.lower() == ".srt"
+            or media_type.startswith("text/")):
+        # The renderer burns in SRT via ffmpeg's subtitles filter; anything
+        # else selected on the timeline would fail at export time. Reject at
+        # upload, where the user can still pick a different file.
+        raise ValueError("字幕素材请上传 .srt 文件")
     suffix = Path(file.filename or "asset").suffix.lower()[:10]
     target_dir = PROJECT_MEDIA_DIR / project_id / "assets"
     target_dir.mkdir(parents=True, exist_ok=True)

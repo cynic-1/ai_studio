@@ -46,7 +46,7 @@ async function logout() {
           {{ tasks.active.length ? `${tasks.active.length} 个任务处理中` : '任务中心' }}
         </button>
         <span class="user-name">{{ session.user?.display_name || session.user?.username }}</span>
-        <button class="icon-btn" title="退出登录" @click="logout">↗</button>
+        <button class="icon-btn" title="退出登录" aria-label="退出登录" @click="logout">↗</button>
       </div>
     </header>
     <main class="app-main"><RouterView /></main>

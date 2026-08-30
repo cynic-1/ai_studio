@@ -70,10 +70,17 @@ describe('TaskCenter progress', () => {
     expect(render().find('.task-top time').text()).toBe('')
   })
 
-  it('replaces every dot in an operation name, not just the first', () => {
+  it('maps every known operation to a Chinese label', () => {
     const store = useTaskStore()
     store.drawerOpen = true
     store.merge(task({ operation: 'shot.keyframe.generate' }))
-    expect(render().find('.task-card b').text()).toBe('shot · keyframe · generate')
+    expect(render().find('.task-card b').text()).toBe('生成高清锚点')
+  })
+
+  it('falls back to a dotted-but-readable label for an unknown operation', () => {
+    const store = useTaskStore()
+    store.drawerOpen = true
+    store.merge(task({ operation: 'mystery.thing' }))
+    expect(render().find('.task-card b').text()).toBe('mystery · thing')
   })
 })

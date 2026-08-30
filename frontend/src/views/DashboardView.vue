@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { api, del, errorMessage, post } from '../api'
+import { projectStatusLabel } from '../labels'
 import type { Project, ProjectKind } from '../types'
 
 const router = useRouter()
@@ -21,7 +22,7 @@ const templates: Array<{kind: ProjectKind; icon: string; title: string; kicker: 
   { kind: 'single_clip', icon: '✦', title: '从文字创作镜头', kicker: 'TEXT TO VIDEO', desc: '描述画面、动作、对白与声音，生成 5–15 秒完整镜头。', result: '适合广告、氛围片、创意试镜' },
   { kind: 'reference', icon: '◈', title: '用参考素材创作', kicker: 'CONSISTENT VIDEO', desc: '上传人物、场景、首尾帧或视频，让角色和视觉保持一致。', result: '适合角色演绎、产品与风格复刻' },
   { kind: 'story', icon: '▤', title: '从故事制作成片', kicker: 'STORY TO FILM', desc: '从小说或故事开始，完成剧本、资产、分镜、逐镜生成和合成。', result: '适合漫剧、短片与连续剧集' },
-  { kind: 'continuation', icon: '↝', title: '从成片继续创作', kicker: 'CONTINUE A FILM', desc: '选择已有镜头作为开端，让 AI 编排并生成后续章节。', result: '适合续集、扩写与多版本探索' },
+  { kind: 'continuation', icon: '↝', title: '从成片继续创作', kicker: 'CONTINUE A FILM', desc: '上传已有镜头或成片作为参考素材，顺着它继续生成后续画面。', result: '适合续集、扩写与多版本探索' },
 ]
 
 const regularProjects = computed(() => projects.value.filter(x => x.kind !== 'library'))
@@ -113,7 +114,7 @@ onMounted(load)
             <span v-else-if="!project.cover_url">{{ project.kind === 'story' ? '▤' : project.kind === 'reference' ? '◈' : '✦' }}</span>
             <div v-if="project.active_task" class="cover-status"><span class="spinner" />{{ project.active_task.message }}</div>
           </div>
-          <div class="project-meta"><b>{{ project.name }}</b><span>{{ dateLabel(project.updated_at) }} · {{ project.status }}</span></div></button>
+          <div class="project-meta"><b>{{ project.name }}</b><span>{{ dateLabel(project.updated_at) }} · {{ projectStatusLabel(project.status) }}</span></div></button>
           <button class="project-delete" title="删除作品" aria-label="删除作品" @click="deleteTarget=project">删除</button>
         </article>
       </div>

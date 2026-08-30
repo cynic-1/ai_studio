@@ -202,6 +202,28 @@ class StudioV3ApiTests(unittest.TestCase):
             render.render_timeline(project["id"])
         self.assertIn("字幕", str(raised.exception))
 
+    def test_subtitle_assets_accept_srt_and_reject_other_kinds(self):
+        # The timeline offers a subtitle picker and the renderer burns SRT in,
+        # so the upload endpoint is the last place that can keep a wrong file
+        # out — otherwise the failure only surfaces minutes later in an
+        # ffmpeg export error.
+        project = self.create_project()
+        good = self.client.post(
+            f"/api/v2/projects/{project['id']}/assets", headers=self.headers,
+            files={"file": ("subs.srt",
+                            "1\n00:00:01,000 --> 00:00:02,000\n你好\n".encode("utf-8"), None)},
+            data={"kind": "subtitle"},
+        )
+        self.assertEqual(good.status_code, 201, good.text)
+        self.assertEqual(good.json()["kind"], "subtitle")
+        bad = self.client.post(
+            f"/api/v2/projects/{project['id']}/assets", headers=self.headers,
+            files={"file": ("clip.mp4", b"not a subtitle", "video/mp4")},
+            data={"kind": "subtitle"},
+        )
+        self.assertEqual(bad.status_code, 400, bad.text)
+        self.assertIn("srt", bad.json()["summary"])
+
     # ---- story workspace read failures (P0#4) -------------------------------
     #
     # "I could not read this" and "there is nothing here yet" look identical to
@@ -282,6 +304,66 @@ class StudioV3ApiTests(unittest.TestCase):
         # The untouched shot list must survive the refused write.
         shots = json.loads((workspace / "shots.json").read_text(encoding="utf-8"))
         self.assertEqual(shots[0]["action"], "推近货架")
+
+    # ---- 多模态质检档案 / 复检 API ----------------------------------------
+
+    def test_qa_log_endpoint_serves_durable_records_with_budget(self):
+        project_id, _workspace = self.seed_story_workspace()
+        drama._qa_log_append(self.LEGACY_ID, {"action": "judge", "scope": "video",
+                                              "target_id": "shot_001", "attempt": 1,
+                                              "status": "failed", "run_id": "run_a",
+                                              "model": "vl-judge",
+                                              "critical_violations": ["wrong hair"]})
+        drama._qa_log_append(self.LEGACY_ID, {"action": "prompt_patch", "scope": "video",
+                                              "target_id": "shot_001", "attempt": 1,
+                                              "status": "failed", "run_id": "run_a",
+                                              "patch": "[QA-CORRECTION] keep bob"})
+        body = self.client.get(f"/api/v2/projects/{project_id}/qa-log").json()
+        self.assertEqual(body["total"], 2)
+        self.assertEqual([e["action"] for e in body["entries"]],
+                         ["judge", "prompt_patch"])
+        self.assertGreaterEqual(body["budget"]["max_qa_calls_per_run"], 1)
+        self.assertIn("shot_attempts", body["attempts"])
+        filtered = self.client.get(
+            f"/api/v2/projects/{project_id}/qa-log", params={"action": "prompt_patch"}
+        ).json()
+        self.assertEqual([e["action"] for e in filtered["entries"]], ["prompt_patch"])
+
+    def test_qa_log_requires_a_story_project(self):
+        project = self.create_project()
+        response = self.client.get(f"/api/v2/projects/{project['id']}/qa-log")
+        self.assertEqual(response.status_code, 404)
+
+    def test_story_file_serves_candidate_media_and_blocks_traversal(self):
+        project_id, workspace = self.seed_story_workspace()
+        png = bytes.fromhex(
+            "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4"
+            "890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082")
+        (workspace / "assets").mkdir(exist_ok=True)
+        (workspace / "assets" / "char_1.rejected_1.png").write_bytes(png)
+        served = self.client.get(
+            f"/api/v2/projects/{project_id}/story-file",
+            params={"path": "assets/char_1.rejected_1.png"})
+        self.assertEqual(served.status_code, 200)
+        self.assertEqual(served.content, png)
+        for attempt in ("../secrets.env", "shots/../../bible.json/..",
+                        "/etc/passwd"):
+            blocked = self.client.get(f"/api/v2/projects/{project_id}/story-file",
+                                      params={"path": attempt})
+            self.assertEqual(blocked.status_code, 404, attempt)
+
+    def test_qa_rescan_task_is_registered_and_queued(self):
+        project_id, _workspace = self.seed_story_workspace()
+        response = self.client.post(
+            f"/api/v2/projects/{project_id}/tasks", headers=self.headers,
+            json={"operation": "story.qa.rescan", "inputs": {}})
+        self.assertEqual(response.status_code, 202, response.text)
+        self.assertEqual(response.json()["operation"], "story.qa.rescan")
+        self.assertEqual(response.json()["status"], "queued")
+        bad = self.client.post(
+            f"/api/v2/projects/{project_id}/tasks", headers=self.headers,
+            json={"operation": "story.qa.rescanx", "inputs": {}})
+        self.assertEqual(bad.status_code, 422)
 
     def test_shot_keyframes_are_paths_and_are_served_by_index(self):
         # The legacy runner stores keyframes as project-relative strings, which a

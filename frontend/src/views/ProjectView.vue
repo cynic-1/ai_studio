@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { api, errorMessage, patch, post, upload as uploadFile } from '../api'
+import { assetKindLabel, projectStatusLabel } from '../labels'
 import StoryWorkspace from '../components/StoryWorkspace.vue'
 import { useTaskStore } from '../stores/tasks'
 import { isTimelineDirty, normalizeTimeline, serializeTimeline, timelineSnapshot } from '../timeline'
@@ -47,6 +48,12 @@ const projectTasks = computed(() => taskStore.ordered.filter(x => x.project_id =
 const activeTask = computed(() => projectTasks.value.find(x => !['succeeded','failed','cancelled'].includes(x.status)))
 const optimized = computed(() => projectTasks.value.find(x => x.operation === 'prompt.optimize' && x.status === 'succeeded' && x.result?.enhanced))
 const latestOutput = computed(() => projectTasks.value.find(x => x.result?.url && x.status === 'succeeded'))
+/** Only a timeline render is "the film"; a single generated clip must not be
+ *  labelled 最终成片 just because it happens to carry a URL. */
+function outputLabel(task: StudioTask) {
+  if (task.operation === 'timeline.render') return task.result?.preview ? '时间线代理预览' : '最终成片'
+  return '生成的镜头'
+}
 const modeLabel = computed(() => {
   const mode = inferredMode()
   const spec = h3Capabilities.value?.modes?.[mode]
@@ -57,12 +64,25 @@ const durationMax = computed(() => Number(h3Capabilities.value?.duration?.max_se
 const uploadAccept = computed(() => {
   if (uploadKind.value === 'first_frame' || uploadKind.value === 'last_frame') return 'image/*'
   if (uploadKind.value === 'reference_audio' || uploadKind.value === 'audio') return 'audio/*'
+  if (uploadKind.value === 'subtitle') return '.srt,text/plain'
   return 'image/*,video/*,audio/*'
 })
 const uploadHint = computed(() => {
   if (uploadKind.value === 'first_frame' || uploadKind.value === 'last_frame') return '仅接受图片'
   if (uploadKind.value === 'reference_audio' || uploadKind.value === 'audio') return '仅接受音频'
+  if (uploadKind.value === 'subtitle') return '仅接受 .srt 字幕文件'
   return '可选择图片、视频或音频'
+})
+// The two upload selects do not offer the same kinds (the creation tab is only
+// about H3 generation references). A shared uploadKind could otherwise hold
+// "audio"/"subtitle" while the creation-tab select renders a blank box.
+const UPLOAD_KINDS_BY_TAB: Record<string, string[]> = {
+  create: ['reference', 'reference_audio', 'first_frame', 'last_frame'],
+  assets: ['reference', 'reference_audio', 'first_frame', 'last_frame', 'audio', 'subtitle'],
+}
+watch(tab, (next) => {
+  const allowed = UPLOAD_KINDS_BY_TAB[next]
+  if (allowed && !allowed.includes(uploadKind.value)) uploadKind.value = 'reference'
 })
 const referenceLimits = computed(() => ({
   max_images: 9, max_videos: 3, max_audios: 3, max_files: 12,
@@ -295,7 +315,7 @@ watch(() => taskStore.ordered.map(x => `${x.id}:${x.status}`).join('|'), () => {
     <header class="project-header">
       <button class="back-btn" @click="router.push('/')">← 作品</button>
       <div class="project-identity"><span class="eyebrow">{{ project.kind.replace('_',' ') }}</span><h1 @dblclick="rename">{{ project.name }}</h1></div>
-      <div class="project-status"><span v-if="activeTask" class="status-chip active"><i class="spinner" />{{ activeTask.message }}</span><span v-else class="status-chip">{{ project.status }}</span></div>
+      <div class="project-status"><span v-if="activeTask" class="status-chip active"><i class="spinner" />{{ activeTask.message }}</span><span v-else class="status-chip">{{ projectStatusLabel(project.status) }}</span></div>
     </header>
     <div v-if="project.story_error" class="workspace-error" role="alert"><b>故事数据读取失败</b><span>{{ project.story_error }}。为避免误判，页面没有把"加载失败"显示成"还没有内容"，请先不要重新分析故事。</span><button @click="load()">重新读取</button></div>
     <nav class="workspace-tabs">
@@ -304,7 +324,7 @@ watch(() => taskStore.ordered.map(x => `${x.id}:${x.status}`).join('|'), () => {
       <button :class="{active:tab==='timeline'}" @click="tab='timeline'">时间线 <span>{{ timeline?.clips?.length || 0 }}</span></button>
       <button :class="{active:tab==='output'}" @click="tab='output'">成片</button>
     </nav>
-    <div v-if="error" class="workspace-error"><b>暂时无法继续</b><span>{{ error }}</span><button @click="error=''">×</button></div>
+    <div v-if="error" class="workspace-error"><b>暂时无法继续</b><span>{{ error }}</span><button aria-label="关闭提示" @click="error=''">×</button></div>
 
     <section v-if="tab==='create' && !isStory" class="creation-layout">
       <div class="creation-main">
@@ -315,7 +335,7 @@ watch(() => taskStore.ordered.map(x => `${x.id}:${x.status}`).join('|'), () => {
         </div>
         <div class="panel reference-strip"><div class="panel-title"><div><span class="eyebrow">MULTIMODAL REFERENCES</span><h2>H3 参考素材 <small>可选</small></h2></div><div class="upload-control"><select v-model="uploadKind"><option value="reference">人物 / 场景 / 动作参考</option><option value="reference_audio">音色 / 音乐 / 节奏参考</option><option value="first_frame">首帧</option><option value="last_frame">尾帧</option></select><label class="secondary upload-btn" :title="uploadHint">{{ uploading ? '上传中…' : '添加素材' }}<input type="file" :accept="uploadAccept" multiple hidden @change="upload"></label></div><small class="upload-hint">{{ uploadHint }}</small></div>
           <div v-if="!assets.length" class="drop-empty"><span>＋</span><div><b>没有参考也可以生成</b><small>加入人物、场景或关键帧后，系统会自动切换为一致性创作。</small></div></div>
-          <div v-else class="asset-row"><article v-for="asset in assets.slice(0,8)" :key="asset.id" class="asset-mini"><video v-if="asset.mime_type.startsWith('video/')" :src="asset.url" muted /><img v-else-if="asset.mime_type.startsWith('image/')" :src="asset.url"><span>{{ asset.kind }}</span><b>{{ asset.name }}</b></article><button class="asset-more" @click="tab='assets'">查看全部</button></div>
+          <div v-else class="asset-row"><article v-for="asset in assets.slice(0,8)" :key="asset.id" class="asset-mini"><video v-if="asset.mime_type.startsWith('video/')" :src="asset.url" muted /><img v-else-if="asset.mime_type.startsWith('image/')" :src="asset.url"><span>{{ assetKindLabel(asset.kind) }}</span><b>{{ asset.name }}</b></article><button class="asset-more" @click="tab='assets'">查看全部</button></div>
         </div>
       </div>
       <aside class="inspector panel"><span class="eyebrow">SHOT SETTINGS</span><h2>镜头设置</h2>
@@ -331,9 +351,9 @@ watch(() => taskStore.ordered.map(x => `${x.id}:${x.status}`).join('|'), () => {
 
     <div v-if="tab==='create' && isStory" class="story-workspace-wrap"><StoryWorkspace :project="project" :active-task="activeTask" @reload="load(true)" /></div>
 
-    <section v-if="tab==='assets'" class="asset-library page-inner"><div class="section-head"><div><span class="eyebrow">PROJECT MEDIA</span><h2>项目素材</h2></div><div class="upload-control"><select v-model="uploadKind"><option value="reference">H3 图片 / 视频参考</option><option value="reference_audio">H3 音频参考</option><option value="first_frame">首帧</option><option value="last_frame">尾帧</option><option value="audio">时间线音乐 / 声音</option></select><label class="primary upload-btn" :title="uploadHint">添加素材<input type="file" :accept="uploadAccept" multiple hidden @change="upload"></label></div></div>
+    <section v-if="tab==='assets'" class="asset-library page-inner"><div class="section-head"><div><span class="eyebrow">PROJECT MEDIA</span><h2>项目素材</h2></div><div class="upload-control"><select v-model="uploadKind"><option value="reference">H3 图片 / 视频参考</option><option value="reference_audio">H3 音频参考</option><option value="first_frame">首帧</option><option value="last_frame">尾帧</option><option value="audio">时间线音乐 / 声音</option><option value="subtitle">时间线字幕 SRT</option></select><label class="primary upload-btn" :title="uploadHint">添加素材<input type="file" :accept="uploadAccept" multiple hidden @change="upload"></label></div></div>
       <div v-if="!assets.length" class="empty"><span>＋</span><b>项目里还没有素材</b><small>上传人物、场景、关键帧、视频或声音。</small></div>
-      <div v-else class="asset-grid"><article v-for="asset in assets" :key="asset.id"><div class="asset-preview"><video v-if="asset.mime_type.startsWith('video/')" :src="asset.url" controls preload="metadata"/><img v-else-if="asset.mime_type.startsWith('image/')" :src="asset.url"><div v-else class="file-icon">♫</div></div><span class="status-chip">{{ asset.kind }}</span><b>{{ asset.name }}</b><small v-if="asset.metadata.upload_warning" class="warn">{{ asset.metadata.upload_warning }}</small></article></div>
+      <div v-else class="asset-grid"><article v-for="asset in assets" :key="asset.id"><div class="asset-preview"><video v-if="asset.mime_type.startsWith('video/')" :src="asset.url" controls preload="metadata"/><img v-else-if="asset.mime_type.startsWith('image/')" :src="asset.url"><div v-else class="file-icon">♫</div></div><span class="status-chip">{{ assetKindLabel(asset.kind) }}</span><b>{{ asset.name }}</b><small v-if="asset.metadata.upload_warning" class="warn">{{ asset.metadata.upload_warning }}</small></article></div>
     </section>
 
     <section v-if="tab==='timeline'" class="timeline-page page-inner"><div class="section-head"><div><span class="eyebrow">EDIT & ASSEMBLE</span><h2>镜头时间线</h2><p>拖动顺序前可使用箭头调整；修改采用版本保护，不会覆盖其他页面。</p></div><span v-if="timelineDirty" class="status-chip active">时间线有未保存修改</span><button class="primary" :disabled="savingTimeline" @click="saveTimeline">{{ savingTimeline ? '保存中…' : timelineDirty ? '保存时间线' : '已保存' }}</button></div>
@@ -343,14 +363,14 @@ watch(() => taskStore.ordered.map(x => `${x.id}:${x.status}`).join('|'), () => {
         <label>背景音乐<select v-model="timeline.bgm.asset_id"><option value="">不使用背景音乐</option><option v-for="audio in audios" :key="audio.id" :value="audio.id">{{ audio.name }}</option></select></label>
         <label v-if="timeline.bgm?.asset_id">音乐音量 <b>{{ Math.round((timeline.bgm.gain ?? .25) * 100) }}%</b><input v-model.number="timeline.bgm.gain" type="range" min="0" max="1" step="0.05"></label>
         <label class="check-line"><input v-model="timeline.subtitle.enabled" type="checkbox"> 启用字幕</label>
-        <label v-if="timeline.subtitle.enabled">字幕文件<select v-model="timeline.subtitle.asset_id"><option value="">请选择 SRT</option><option v-for="subtitle in subtitles" :key="subtitle.id" :value="subtitle.id">{{ subtitle.name }}</option></select></label>
+        <label v-if="timeline.subtitle.enabled">字幕文件<select v-model="timeline.subtitle.asset_id"><option value="">请选择 SRT</option><option v-for="subtitle in subtitles" :key="subtitle.id" :value="subtitle.id">{{ subtitle.name }}</option></select><small v-if="!subtitles.length" class="upload-hint">还没有字幕文件，可在「素材」页上传 SRT。</small></label>
         <label v-if="timeline.subtitle.enabled" class="check-line"><input v-model="timeline.subtitle.burn_in" type="checkbox"> 烧录到画面</label>
       </div>
       <div v-if="timeline?.clips?.length" class="render-actions"><div><b>代理预览</b><small>低分辨率快速检查节奏与顺序</small><button class="secondary" @click="createTask('timeline.render',{preview:true})">渲染预览</button></div><div><b>最终成片</b><small>按项目画质合成 MP4</small><button class="primary" @click="createTask('timeline.render',{preview:false})">导出成片</button></div></div>
     </section>
 
     <section v-if="tab==='output'" class="output-page page-inner"><div class="section-head"><div><span class="eyebrow">FINAL OUTPUT</span><h2>预览与导出</h2></div></div>
-      <div v-if="latestOutput" class="final-player panel"><video :src="latestOutput.result.url" controls autoplay/><div><b>{{ latestOutput.result.preview ? '时间线代理预览' : '最终成片' }}</b><a class="primary" :href="latestOutput.result.url" download>下载视频</a></div></div>
+      <div v-if="latestOutput" class="final-player panel"><video :src="latestOutput.result.url" controls autoplay muted playsinline/><div><b>{{ outputLabel(latestOutput) }}</b><a class="primary" :href="latestOutput.result.url" download>下载视频</a></div></div>
       <div v-else-if="videos.length" class="output-grid"><article v-for="video in videos" :key="video.id"><video :src="video.url" controls preload="metadata"/><b>{{ video.name }}</b><a class="secondary" :href="video.url" download>下载</a></article></div>
       <div v-else class="empty"><span>▶</span><b>还没有可播放的成片</b><small>完成镜头生成或在时间线中导出后，视频会出现在这里。</small></div>
     </section>

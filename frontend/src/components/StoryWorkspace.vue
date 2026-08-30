@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api, errorMessage, patch, post, upload } from '../api'
 import { useTaskStore } from '../stores/tasks'
 import { releaseFocusTrap, trapFocus } from '../modalFocus'
+import { shotStatusLabel } from '../labels'
 import type { Project, StudioTask } from '../types'
 
 const props = defineProps<{ project: Project; activeTask?: StudioTask | null }>()
@@ -51,7 +52,7 @@ const assetReferenceIds = ref<string[]>([])
 // 因此只影响这些生成任务，不会改动系统设置。'' = 跟随系统「出图」配置。
 const imageProviders = ref<any[]>([])
 const assetModelChoice = ref('')
-type EditorTab = 'conversation' | 'structured' | 'refs'
+type EditorTab = 'conversation' | 'structured' | 'refs' | 'quality'
 const editorTab = ref<EditorTab>('conversation')
 const structuredForm = ref<Record<string, any>>({})
 const structuredOriginal = ref<Record<string, any>>({})
@@ -284,6 +285,7 @@ function beginNovelEdit() {
 
 async function saveNovel() {
   if (!novelDraft.value.trim() || submitting.value) return
+  if (!window.confirm('保存会用新原文重新建立剧本与世界设定，现有分镜和资产引用可能失效。确定继续吗？')) return
   const config = props.project.config as any
   const creative = config?.creative || {}
   const storyMeta = (props.project.story as any)?.meta || {}
@@ -340,6 +342,30 @@ const modeLabel = computed(() => {
 
 function confirmStage(s: string) {
   reviews.value[s] = { confirmed: !reviews.value[s]?.confirmed }
+}
+
+// ---------------------------------------------------------------------------
+// Destructive-batch guards
+//
+// Every button below submits with force:true, which overwrites finished work
+// (re-draws every bible image, resets every shot clip) and burns a lot of GPU
+// / image quota. One accidental click must not start that; the one-click
+// "生成剩余图片" (force:false) path stays unguarded on purpose.
+// ---------------------------------------------------------------------------
+function regenerateAllAssets() {
+  if (!window.confirm('重新生成全部会覆盖所有角色 / 场景 / 道具的现有定妆图，并消耗大量出图额度。确定继续吗？')) return
+  void createTask('asset.generate', { kind: 'all', force: true }, assetModelOverrides())
+}
+function planShotsFlow() {
+  if (shots.value.length &&
+      !window.confirm('重新规划分镜会丢弃当前全部分镜与逐镜提示词修改，AI 将基于最新剧本重建镜头表。确定继续吗？')) return
+  void createTask('shots.plan', { shot_ids: [], force: false })
+}
+function batchGenerateFlow(quality: ShotQuality) {
+  const finished = shots.value.filter((shot: any) => shot.status === 'done').length
+  if (finished &&
+      !window.confirm(`此按钮会重置全部 ${shots.value.length} 个镜头（含 ${finished} 个已完成）并重新生成，现有视频将被新结果覆盖。确定继续吗？`)) return
+  void createTask('shots.generate', { shot_ids: [], force: true, quality })
 }
 
 function videoFor(shotId: string) {
@@ -529,6 +555,22 @@ function openPrompt(shot: any) {
     structuredOriginal.value[f] = shot[f] ?? ''
   }
   promptOpen.value = true
+}
+
+/**
+ * The structured tab carries an explicit 「未保存」 badge, so closing must not
+ * silently destroy that work. Every close path (×, scrim, Esc) funnels here.
+ */
+function requestClosePrompt() {
+  if (structuredDirty.value &&
+      !window.confirm('结构化修改尚未保存，关闭会丢弃这些修改。确定关闭吗？')) return
+  promptOpen.value = false
+}
+
+function openShotQuality(shot: any) {
+  // Same dialog, straight onto the QA timeline — the bug-hunting shortcut.
+  openPrompt(shot)
+  editorTab.value = 'quality'
 }
 
 function focusStructured(field: string) {
@@ -775,6 +817,105 @@ function dateLabel(ts: number | string) {
   return new Date(timestamp * 1000).toLocaleString('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 }
 
+// ---------------------------------------------------------------------------
+// 质检档案（drama_visual_qa 多模态判定全程留痕，逐条可查）
+// ---------------------------------------------------------------------------
+const qaOpen = ref(false)
+const qaLoading = ref(false)
+const qaLog = ref<any>(null)
+const qaScope = ref('')
+const qaStatus = ref('')
+const qaRun = ref('')
+const qaExpanded = ref<Set<number>>(new Set())
+let qaTimer: number | null = null
+
+function storyFileUrl(path: string) {
+  return `/api/v2/projects/${props.project.id}/story-file?path=${encodeURIComponent(path)}`
+}
+
+async function loadQaLog() {
+  qaLoading.value = true
+  try {
+    const params = new URLSearchParams({ limit: '400' })
+    if (qaScope.value) params.set('scope', qaScope.value)
+    if (qaStatus.value) params.set('status', qaStatus.value)
+    if (qaRun.value) params.set('run_id', qaRun.value)
+    qaLog.value = await api<any>(`/api/v2/projects/${props.project.id}/qa-log?${params}`)
+  } catch (e: any) { showError(errorMessage(e) || '无法读取质检档案') }
+  finally { qaLoading.value = false }
+}
+
+function qaScopeLabel(scope: string) {  return ({
+    character: '角色资产', location: '场景资产', prop: '道具资产',
+    anchor: '首帧锚点', anchor_repair: '锚点尾帧修复', video: '镜头成片',
+    rescan: '重新质检',
+  } as Record<string, string>)[scope] || scope || '—'
+}
+const qaRunIds = computed<string[]>(() => {
+  const seen = new Set<string>()
+  for (const entry of ((qaLog.value?.entries || []) as any[])) {
+    if (entry?.run_id) seen.add(String(entry.run_id))
+  }
+  return [...seen]
+})
+function qaStatusLabel(status: string) {
+  return ({
+    passed: '通过', failed: '未通过', unavailable: '模型不可用',
+    budget_exhausted: '预算耗尽', stale: '已过期', skipped: '已跳过',
+  } as Record<string, string>)[status] || status || '—'
+}
+function qaActionLabel(action: string) {
+  return ({
+    judge: '多模态判定', prompt_patch: '提示词校正', prompt_patch_skipped: '跳过校正（锁稿）',
+    budget_exhausted: '预算阻断', unavailable: '模型缺失', extract_error: '抽帧失败',
+    rescan: '只读复检',
+  } as Record<string, string>)[action] || action || '—'
+}
+function toggleQaRow(index: number) {
+  const next = new Set(qaExpanded.value)
+  if (next.has(index)) next.delete(index)
+  else next.add(index)
+  qaExpanded.value = next
+}
+function openQaArchive() {
+  qaOpen.value = true
+  void loadQaLog()
+  // 生成进行中打开档案时自动刷新，结束后停止，避免无意义的轮询。
+  if (qaTimer === null) {
+    qaTimer = window.setInterval(() => {
+      if (!qaOpen.value) return
+      if (props.activeTask) void loadQaLog()
+    }, 6000)
+  }
+}
+onBeforeUnmount(() => {
+  if (qaTimer !== null) { window.clearInterval(qaTimer); qaTimer = null }
+})
+
+function qaMetrics(qa: any) {
+  const metrics = qa?.metrics || {}
+  return ['identity', 'wardrobe', 'scene', 'continuity']
+    .filter(key => metrics[key] !== undefined && metrics[key] !== null)
+    .map(key => ({
+      key,
+      label: ({ identity: '身份', wardrobe: '服装', scene: '场景', continuity: '连续性' } as Record<string, string>)[key],
+      value: Number(metrics[key]),
+    }))
+}
+function videoAttemptTimeline(shot: any) {
+  return [...(shot?.video_candidates || [])].sort((a: any, b: any) => (a.attempt || 0) - (b.attempt || 0))
+}
+const shotQaSummary = computed(() => {
+  const list: any[] = shots.value || []
+  const judged = list.filter((shot: any) => shot.video_qa?.status)
+  return {
+    total: list.length,
+    judged: judged.length,
+    failed: judged.filter((shot: any) => shot.video_qa.status !== 'passed').length,
+    retried: list.filter((shot: any) => (shot.video_candidates || []).length > 1).length,
+  }
+})
+
 // The shot/asset objects held by the modals are snapshots taken when the modal
 // opened. After a reload they must be re-pointed at the fresh data, otherwise
 // the editor keeps showing a deleted keyframe or a superseded anchor image.
@@ -800,18 +941,21 @@ watch(promptOpen, (open) => { if (!open) waitEpoch += 1 })
 // document level and close the top-most open dialog.
 function onGlobalKeydown(event: KeyboardEvent) {
   if (event.key !== 'Escape') return
-  if (assetPromptOpen.value) assetPromptOpen.value = false
+  if (qaOpen.value) qaOpen.value = false
+  else if (assetPromptOpen.value) assetPromptOpen.value = false
   else if (requestOpen.value) requestOpen.value = false
-  else if (promptOpen.value) promptOpen.value = false
+  else if (promptOpen.value) requestClosePrompt()
 }
 const shotEditorEl = ref<HTMLElement | null>(null)
 const requestViewerEl = ref<HTMLElement | null>(null)
 const assetEditorEl = ref<HTMLElement | null>(null)
+const qaArchiveEl = ref<HTMLElement | null>(null)
 
 // role="dialog" on its own still lets Tab walk into the page behind the scrim,
 // and closing left focus on whatever the last click had been.
-watch([promptOpen, requestOpen, assetPromptOpen], () => {
-  const open = assetPromptOpen.value ? assetEditorEl.value
+watch([promptOpen, requestOpen, assetPromptOpen, qaOpen], () => {
+  const open = qaOpen.value ? qaArchiveEl.value
+    : assetPromptOpen.value ? assetEditorEl.value
     : requestOpen.value ? requestViewerEl.value
     : promptOpen.value ? shotEditorEl.value : null
   if (open) void nextTick(() => trapFocus(open))
@@ -1022,9 +1166,12 @@ watch(() => props.project, () => {
           <button class="secondary" :disabled="submitting || !!activeTask || !assetStats.missing" @click="createTask('asset.generate',{kind:'all',force:false},assetModelOverrides())">
             {{ submitting ? '⏳ 正在提交…' : assetStats.missing ? `🖼 生成剩余图片（${assetStats.missing}）` : '✓ 图片已齐' }}
           </button>
-          <button class="primary generate-all-btn" :disabled="submitting || !!activeTask" @click="createTask('asset.generate',{kind:'all',force:true},assetModelOverrides())">
+          <button class="primary generate-all-btn" :disabled="submitting || !!activeTask" @click="regenerateAllAssets">
             {{ submitting ? '⏳ 正在提交…' : '⚡ 重新生成全部' }}
           </button>
+          <button class="secondary" :disabled="submitting || !!activeTask" title="用多模态模型复检已挂载的角色 / 场景 / 道具图，只标记不删除"
+                  @click="createTask('story.qa.rescan',{include_shots:false})">♻ 重新质检</button>
+          <button class="secondary" title="逐条查看每次质检判定与提示词校正" @click="openQaArchive">📁 质检档案</button>
         </div>
       </div>
 
@@ -1042,7 +1189,7 @@ watch(() => props.project, () => {
           <div class="world-grid">
             <article v-for="item in pagedCharacters" :key="item.id" class="world-card panel" :class="{ 'has-image': item.asset?.file || item.asset?.local }">
               <div class="world-card-thumb">
-                <img v-if="item.asset?.file || item.asset?.local" :src="worldImage(item, 'character')" :alt="item.name">
+                <img v-if="item.asset?.file || item.asset?.local" :src="worldImage(item, 'character')" :alt="item.name" @error="($event.target as HTMLImageElement).style.display = 'none'">
                 <div class="world-placeholder" v-else><span>待生成</span></div>
                 <span class="asset-status" :class="statusOf(item).className">{{ statusOf(item).label }}</span>
               </div>
@@ -1085,7 +1232,7 @@ watch(() => props.project, () => {
           <div class="world-grid">
             <article v-for="item in pagedLocations" :key="item.id" class="world-card panel" :class="{ 'has-image': item.asset?.file || item.asset?.local }">
               <div class="world-card-thumb">
-                <img v-if="item.asset?.file || item.asset?.local" :src="worldImage(item, 'location')" :alt="item.name">
+                <img v-if="item.asset?.file || item.asset?.local" :src="worldImage(item, 'location')" :alt="item.name" @error="($event.target as HTMLImageElement).style.display = 'none'">
                 <div class="world-placeholder" v-else><span>待生成</span></div>
                 <span class="asset-status" :class="statusOf(item).className">{{ statusOf(item).label }}</span>
               </div>
@@ -1122,7 +1269,7 @@ watch(() => props.project, () => {
           <div class="world-grid">
             <article v-for="item in pagedProps" :key="item.id" class="world-card panel" :class="{ 'has-image': item.asset?.file || item.asset?.local }">
               <div class="world-card-thumb">
-                <img v-if="item.asset?.file || item.asset?.local" :src="worldImage(item, 'prop')" :alt="item.name">
+                <img v-if="item.asset?.file || item.asset?.local" :src="worldImage(item, 'prop')" :alt="item.name" @error="($event.target as HTMLImageElement).style.display = 'none'">
                 <div class="world-placeholder" v-else><span>待生成</span></div>
                 <span class="asset-status" :class="statusOf(item).className">{{ statusOf(item).label }}</span>
               </div>
@@ -1166,9 +1313,16 @@ watch(() => props.project, () => {
           <button v-if="shots.length" class="review-confirm" :class="{confirmed:reviews.shots?.confirmed}" @click="confirmStage('shots')">
             {{ reviews.shots?.confirmed ? '✓ 分镜已确认' : '确认全部分镜' }}
           </button>
-          <button class="secondary" :disabled="submitting || !!activeTask" @click="createTask('shots.plan',{shot_ids:[],force:false})">
+          <button class="secondary" :disabled="submitting || !!activeTask" @click="planShotsFlow">
             {{ shots.length ? '重新规划分镜' : '规划分镜' }}
           </button>
+          <button v-if="shots.length" class="secondary" :disabled="submitting || !!activeTask" title="按 Bible/资产哈希审计失效依赖，不调用模型"
+                  @click="createTask('story.consistency.audit',{shot_ids:[],force:false})">🩺 一致性检查</button>
+          <button v-if="shots.length" class="secondary" :disabled="submitting || !!activeTask" title="自动重建失效资产并重置受影响的镜头（有重试上限）"
+                  @click="createTask('story.consistency.repair',{shot_ids:[],force:false})">🔧 自动修复</button>
+          <button v-if="shots.length" class="secondary" :disabled="submitting || !!activeTask" title="用多模态模型复检已挂载图片与已批准成片，只标记不删除"
+                  @click="createTask('story.qa.rescan',{include_shots:true})">♻ 重新质检</button>
+          <button v-if="shots.length" class="secondary" title="逐条查看每次质检判定、提示词校正与预算阻断" @click="openQaArchive">📁 质检档案</button>
         </div>
       </div>
 
@@ -1204,14 +1358,24 @@ watch(() => props.project, () => {
           <small>正式版会自动审计并修复失效资产、首帧和下游连续性；无需逐项手工处理。</small>
         </div>
         <div class="batch-quality-actions">
-          <button class="secondary" :disabled="submitting || !!activeTask || !!anchorStats.missing" @click="createTask('shots.generate',{shot_ids:[],force:true,quality:'draft'})">
+          <button class="secondary" :disabled="submitting || !!activeTask || !!anchorStats.missing" @click="batchGenerateFlow('draft')">
             {{ submitting ? '⏳ 正在提交…' : '⚡ 快速调试版（低清）' }}
           </button>
-          <button class="primary" :disabled="submitting || !!activeTask" @click="createTask('shots.generate',{shot_ids:[],force:true,quality:'final'})">
+          <button class="primary" :disabled="submitting || !!activeTask" @click="batchGenerateFlow('final')">
             {{ submitting ? '⏳ 正在提交…' : '🎬 生成正式版（高清）' }}
           </button>
         </div>
         <small v-if="anchorStats.missing" class="resolution-note">正式版会自动补齐缺失或未通过质检的锚点。</small>
+      </div>
+
+      <!-- Multimodal QA coverage strip: how much of the shot list has been
+           judged and how much automatic correction happened. -->
+      <div v-if="shotQaSummary.judged" class="qa-summary panel" role="status">
+        <b>🔍 多模态质检</b>
+        <span>已判定 {{ shotQaSummary.judged }}/{{ shotQaSummary.total }}</span>
+        <span v-if="shotQaSummary.failed" class="qa-fail">未通过 {{ shotQaSummary.failed }}</span>
+        <span v-if="shotQaSummary.retried">自动重试过 {{ shotQaSummary.retried }} 镜</span>
+        <button class="text-btn" @click="openQaArchive">查看质检档案 →</button>
       </div>
 
       <div v-if="storyUnavailable" class="empty" role="alert">
@@ -1235,8 +1399,9 @@ watch(() => props.project, () => {
           <div class="shot-copy">
             <div class="shot-head">
               <div class="shot-tags">
-                <span class="status-chip" :class="shotStatusClass(shot.status)">{{ shot.status==='qa_retry' ? '自动质检重试' : shot.status==='blocked' ? '一致性阻断' : shot.status==='stale' ? '自动重建待处理' : shot.status || 'pending' }}</span>
-                <span v-if="shot.video_qa?.status" class="quality-chip">质检 {{ shot.video_qa.status==='passed' ? '通过' : '未通过' }}</span>
+                <span class="status-chip" :class="shotStatusClass(shot.status)">{{ shotStatusLabel(shot.status) }}</span>
+                <span v-if="shot.video_qa?.status" class="quality-chip" :class="shot.video_qa.status==='passed' ? 'status-ok' : 'status-fail'"
+                      :title="`质检模型 ${shot.video_qa.model || '未知'} · 详见镜头编辑器「质检记录」`">质检 {{ shot.video_qa.status==='passed' ? '通过' : '未通过' }}{{ (shot.video_candidates || []).length > 1 ? `（${(shot.video_candidates || []).length} 次尝试）` : '' }}</span>
                 <span v-if="shot.quality_stage==='draft'" class="quality-chip">低清调试版</span>
                 <span class="split-chip">{{ shot.split_reason === "duration_limit" ? "⏱ 时长续接" : shot.split_reason === "scene_change" ? "🎬 场景切换" : "▶ 开场" }}</span>
               </div>
@@ -1248,7 +1413,7 @@ watch(() => props.project, () => {
             </div>
             <b class="shot-action-text">{{ shot.action || shot.id }}</b>
             <p v-if="shot.dialogue?.length" class="shot-dialogue">
-              <span v-for="line in shot.dialogue" :key="line.line_no" class="dialogue-line">
+              <span v-for="(line, li) in shot.dialogue" :key="`${shot.id}-${li}`" class="dialogue-line">
                 {{ bible.characters?.find((x:any)=>x.id===line.speaker_id)?.name }}："{{ line.text }}"
               </span>
             </p>
@@ -1258,8 +1423,8 @@ watch(() => props.project, () => {
             </div>
             <div class="shot-actions">
               <button class="secondary" @click="openRequest(shot)">📋 查看请求</button>
-              <button class="primary" :disabled="!!activeTask" @click="openPrompt(shot)">✎ 编辑分镜</button>
-              <button v-if="videoFor(shot.id) || shot.status==='stale'" class="secondary regen-btn" :disabled="submitting || !!activeTask" @click="openPrompt(shot)">🔄 重新生成</button>
+              <button v-if="shot.video_qa?.status || (shot.video_candidates || []).length || shot.qa_patch_history?.length" class="secondary" @click="openShotQuality(shot)">🔍 质检记录</button>
+              <button class="primary" :disabled="!!activeTask" title="打开编辑器：可改稿并重新生成" @click="openPrompt(shot)">✎ 编辑分镜</button>
             </div>
           </div>
         </article>
@@ -1354,21 +1519,21 @@ watch(() => props.project, () => {
     </section>
 
     <!-- ==================== SHOT EDITOR MODAL ==================== -->
-    <div v-if="promptOpen && selectedShot" class="modal-wrap" @click.self="promptOpen=false">
+    <div v-if="promptOpen && selectedShot" class="modal-wrap" @click.self="requestClosePrompt">
       <section ref="shotEditorEl" class="shot-editor dialog-wide" role="dialog" aria-modal="true" tabindex="-1" :aria-label="`镜头编辑器 ${selectedShot.id}`">
         <header class="modal-header">
           <div>
             <span class="eyebrow">SHOT EDITOR · 镜头编辑器</span>
             <h2><span class="shot-header-id">{{ selectedShot.id }}</span> · {{ selectedShot.action || '分镜编辑' }}</h2>
             <div class="shot-status-line">
-              <span class="status-chip" :class="shotStatusClass(selectedShot.status)">{{ selectedShot.status || '待生成' }}</span>
+              <span class="status-chip" :class="shotStatusClass(selectedShot.status)">{{ shotStatusLabel(selectedShot.status) }}</span>
               <span>{{ selectedShot.duration || '—' }} 秒</span>
               <span>{{ selectedShot.camera || '未指定机位' }}</span>
             </div>
           </div>
           <div class="modal-header-actions">
             <span class="esc-hint">Esc 关闭</span>
-            <button class="dialog-close" aria-label="关闭" @click="promptOpen=false">×</button>
+            <button class="dialog-close" aria-label="关闭" @click="requestClosePrompt">×</button>
           </div>
         </header>
 
@@ -1381,6 +1546,9 @@ watch(() => props.project, () => {
           </button>
           <button :class="{active:editorTab==='refs'}" @click="editorTab='refs'">
             <span class="tab-icon">🖼</span> 参考图片
+          </button>
+          <button :class="{active:editorTab==='quality'}" @click="editorTab='quality'">
+            <span class="tab-icon">🔍</span> 质检记录<span v-if="selectedShot.video_qa?.status && selectedShot.video_qa.status!=='passed'" class="unsaved-dot"> · 未通过</span>
           </button>
         </div>
 
@@ -1475,6 +1643,93 @@ watch(() => props.project, () => {
             </label>
           </div>
         </div>
+
+        <!-- Quality Inspection Tab -->
+        <div v-else-if="editorTab==='quality'" class="qa-editor">
+          <div class="qa-note">
+            <b>🔍 多模态一致性质检</b>
+            <small>每次成片尝试都会抽帧交给质检模型判定；未通过时系统自动按质检意见校正提示词并换种子重建锚点，重试次数受「自动一致性控制」上限约束。全部过程同步写入项目「质检档案」。</small>
+          </div>
+
+          <section class="qa-block">
+            <h4>成片质检（{{ videoAttemptTimeline(selectedShot).length }} 次尝试）</h4>
+            <p v-if="!videoAttemptTimeline(selectedShot).length" class="qa-empty">尚无质检记录：镜头还没有进入正式版成片质检阶段。</p>
+            <article v-for="(attempt,i) in videoAttemptTimeline(selectedShot)" :key="i" class="qa-attempt" :class="attempt.qa?.status">
+              <div class="qa-attempt-head">
+                <b>第 {{ attempt.attempt }} 次成片</b>
+                <span class="status-chip" :class="attempt.qa?.status==='passed' ? 'status-ok' : 'status-fail'">{{ qaStatusLabel(attempt.qa?.status) }}</span>
+                <small>{{ dateLabel(attempt.created_at) }}</small>
+                <small v-if="attempt.qa?.model">模型 {{ attempt.qa.model }}</small>
+                <small v-if="attempt.qa?.provider_id">Provider #{{ attempt.qa.provider_id }}</small>
+              </div>
+              <div v-if="attempt.clip" class="qa-attempt-media">
+                <video :src="storyFileUrl(attempt.clip)" controls preload="metadata"/>
+                <img v-if="attempt.last_frame" :src="storyFileUrl(attempt.last_frame)" alt="尾帧">
+              </div>
+              <div v-if="qaMetrics(attempt.qa).length" class="qa-metrics">
+                <span v-for="metric in qaMetrics(attempt.qa)" :key="metric.key">
+                  {{ metric.label }} <b :class="metric.value>=0.85 ? 'score-ok' : 'score-bad'">{{ (metric.value*100).toFixed(0) }}</b>
+                </span>
+              </div>
+              <ul v-if="attempt.qa?.critical_violations?.length" class="qa-list qa-list-bad">
+                <li v-for="(v,vi) in attempt.qa.critical_violations" :key="vi">⛔ {{ v }}</li>
+              </ul>
+              <ul v-if="attempt.qa?.repair_directives?.length" class="qa-list">
+                <li v-for="(d,di) in attempt.qa.repair_directives" :key="di">🔧 {{ d }}</li>
+              </ul>
+            </article>
+          </section>
+
+          <section v-if="selectedShot.qa_patch_history?.length" class="qa-block">
+            <h4>自动提示词校正</h4>
+            <div v-for="(patch,i) in selectedShot.qa_patch_history" :key="i" class="qa-patch">
+              <span class="status-chip">第 {{ patch.attempt }} 次失败后 · {{ dateLabel(patch.created_at) }}</span>
+              <p>{{ patch.patch }}</p>
+            </div>
+            <div v-if="selectedShot.qa_prompt_patch" class="qa-patch qa-patch-active">
+              <span class="status-chip status-running">下一次生成将附带</span>
+              <p>{{ selectedShot.qa_prompt_patch }}</p>
+            </div>
+          </section>
+
+          <section class="qa-block">
+            <h4>首帧锚点质检</h4>
+            <template v-if="selectedShot.anchor_keyframe?.qa">
+              <div class="qa-attempt-head">
+                <b>当前锚点</b>
+                <span class="status-chip" :class="(selectedShot.anchor_keyframe.qa.status||'')==='passed' ? 'status-ok' : 'status-fail'">{{ qaStatusLabel(selectedShot.anchor_keyframe.qa.status) }}</span>
+                <small v-if="selectedShot.anchor_keyframe.qa.model">模型 {{ selectedShot.anchor_keyframe.qa.model }}</small>
+              </div>
+              <div v-if="qaMetrics(selectedShot.anchor_keyframe.qa).length" class="qa-metrics">
+                <span v-for="metric in qaMetrics(selectedShot.anchor_keyframe.qa)" :key="metric.key">
+                  {{ metric.label }} <b :class="metric.value>=0.85 ? 'score-ok' : 'score-bad'">{{ (metric.value*100).toFixed(0) }}</b>
+                </span>
+              </div>
+              <ul v-if="selectedShot.anchor_keyframe.qa.critical_violations?.length" class="qa-list qa-list-bad">
+                <li v-for="(v,vi) in selectedShot.anchor_keyframe.qa.critical_violations" :key="vi">⛔ {{ v }}</li>
+              </ul>
+            </template>
+            <p v-else class="qa-empty">当前锚点没有质检记录（旧数据或在质检上线前生成）。</p>
+            <div v-if="selectedShot.anchor_keyframe_candidates?.length" class="qa-rejected">
+              <b>被拒绝的锚点候选（{{ selectedShot.anchor_keyframe_candidates.length }}）</b>
+              <div class="shot-refs-grid">
+                <figure v-for="(c,ci) in ((selectedShot.anchor_keyframe_candidates || []) as any[])" :key="ci" class="anchor-candidate qa-thumb">
+                  <img v-if="c.local" :src="storyFileUrl(c.local)" :alt="`被拒锚点 ${ci+1}`">
+                  <figcaption>
+                    <span class="status-chip status-fail">{{ qaStatusLabel(c.qa?.status) }}</span>
+                    <small>{{ (c.qa?.critical_violations || [])[0] || '' }}</small>
+                  </figcaption>
+                </figure>
+              </div>
+            </div>
+          </section>
+
+          <section v-if="selectedShot.status==='blocked'" class="qa-block qa-block-bad">
+            <h4>⛔ 阻断原因</h4>
+            <p>{{ selectedShot.error || '未通过视觉一致性质检' }}</p>
+            <small>处理建议：打开「质检档案」查看模型判定明细；可在「🔍 查看请求」中核对提示词与参考图，或用「AI 对话改稿」手动修正后重新生成。</small>
+          </section>
+        </div>
       </section>
     </div>
 
@@ -1489,7 +1744,7 @@ watch(() => props.project, () => {
           </div>
           <div class="modal-header-actions">
             <span class="esc-hint">Esc 关闭</span>
-            <button class="dialog-close" @click="requestOpen=false">×</button>
+            <button class="dialog-close" aria-label="关闭" @click="requestOpen=false">×</button>
           </div>
         </header>
         <div v-if="requestLoading" class="empty compact"><span class="spinner"/><b>正在读取请求快照</b></div>
@@ -1538,7 +1793,7 @@ watch(() => props.project, () => {
           </div>
           <div class="modal-header-actions">
             <span class="esc-hint">Esc 关闭</span>
-            <button class="dialog-close" @click="assetPromptOpen=false">×</button>
+            <button class="dialog-close" aria-label="关闭" @click="assetPromptOpen=false">×</button>
           </div>
         </header>
 
@@ -1565,9 +1820,55 @@ watch(() => props.project, () => {
                     <span>{{ version.created_at ? dateLabel(Number(version.created_at)) : `版本 v${version.version}` }}</span>
                   </a>
                   <div class="asset-version-actions">
+                    <span v-if="version.qa?.status" class="quality-chip" :class="version.qa.status==='passed' ? 'status-ok' : 'status-fail'">质检{{ version.qa.status==='passed' ? '✓' : '✗' }}</span>
                     <button v-if="!isCurrentAssetVersion(version)" class="text-btn" @click="selectAssetVersion(version)">设为当前</button>
                     <span v-else class="version-current-tag">当前</span>
                     <button class="text-btn danger" @click="deleteAssetVersion(version)">删除</button>
+                  </div>
+                </article>
+              </div>
+            </div>
+
+            <!-- 质检结果：当前挂载版本的多模态判定明细 -->
+            <div v-if="assetRequestData.qa" class="asset-qa-block">
+              <div class="asset-reference-head">
+                <div><b>🔍 质检结果（当前版本）</b><small>多模态模型对照 Production Bible 契约的判定</small></div>
+                <span class="status-chip" :class="assetRequestData.qa.status==='passed' ? 'status-ok' : 'status-fail'">{{ qaStatusLabel(assetRequestData.qa.status) }}</span>
+              </div>
+              <div v-if="qaMetrics(assetRequestData.qa).length" class="qa-metrics">
+                <span v-for="metric in qaMetrics(assetRequestData.qa)" :key="metric.key">
+                  {{ metric.label }} <b :class="metric.value>=0.85 ? 'score-ok' : 'score-bad'">{{ (metric.value*100).toFixed(0) }}</b>
+                </span>
+              </div>
+              <ul v-if="assetRequestData.qa.critical_violations?.length" class="qa-list qa-list-bad">
+                <li v-for="(v,vi) in assetRequestData.qa.critical_violations" :key="vi">⛔ {{ v }}</li>
+              </ul>
+              <ul v-if="assetRequestData.qa.repair_directives?.length" class="qa-list">
+                <li v-for="(d,di) in assetRequestData.qa.repair_directives" :key="di">🔧 {{ d }}</li>
+              </ul>
+              <small v-if="assetRequestData.qa.model || assetRequestData.qa.checked_at" class="qa-meta">
+                <template v-if="assetRequestData.qa.model">模型 {{ assetRequestData.qa.model }} · </template>
+                <template v-if="assetRequestData.qa.checked_at">{{ dateLabel(assetRequestData.qa.checked_at) }}</template>
+              </small>
+            </div>
+
+            <!-- 被拒绝的候选：每一次生成尝试的图片、原因与当时的提示词 -->
+            <div v-if="assetRequestData.candidate_history?.length" class="asset-qa-block">
+              <div class="asset-reference-head">
+                <div><b>未通过的候选（{{ assetRequestData.candidate_history.length }}）</b><small>质检拒绝的候选已存档，不挂载为正式参考图</small></div>
+                <span class="quality-chip">重试上限内自动校正提示词</span>
+              </div>
+              <div class="asset-version-grid">
+                <article v-for="(c,ci) in ((assetRequestData.candidate_history || []) as any[])" :key="ci" class="asset-version-card qa-rejected-card">
+                  <a v-if="c.local" class="asset-version-image" :href="storyFileUrl(c.local)" target="_blank" rel="noopener">
+                    <img :src="storyFileUrl(c.local)" :alt="`被拒候选 ${ci+1}`">
+                    <span>第 {{ c.attempt }} 次 · {{ dateLabel(c.version) }}</span>
+                  </a>
+                  <div class="asset-version-actions">
+                    <span class="status-chip status-fail">{{ qaStatusLabel(c.qa?.status) }}</span>
+                    <small class="qa-reject-reason" :title="(c.qa?.critical_violations || []).join('；')">
+                      {{ (c.qa?.critical_violations || [])[0] || ((c.qa?.repair_directives || [])[0] || '见质检档案') }}
+                    </small>
                   </div>
                 </article>
               </div>
@@ -1610,6 +1911,106 @@ watch(() => props.project, () => {
               <small v-if="assetModelSelection" class="model-tag">🎨 {{ assetModelSelection.label }}</small>
             </button>
           </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- ==================== QA ARCHIVE MODAL ==================== -->
+    <div v-if="qaOpen" class="modal-wrap" @click.self="qaOpen=false">
+      <section ref="qaArchiveEl" class="qa-archive dialog-wide" role="dialog" aria-modal="true" tabindex="-1" aria-label="质检档案">
+        <header class="modal-header">
+          <div>
+            <span class="eyebrow">VISUAL QA ARCHIVE · 质检档案</span>
+            <h2>🔍 多模态质检全程记录</h2>
+            <p>每一条判定、提示词校正和预算阻断都有留痕；点开行可看完整 JSON。</p>
+          </div>
+          <div class="modal-header-actions">
+            <span class="esc-hint">Esc 关闭</span>
+            <button class="dialog-close" aria-label="关闭" @click="qaOpen=false">×</button>
+          </div>
+        </header>
+
+        <div class="qa-archive-bar">
+          <label>对象类型
+            <select v-model="qaScope" @change="loadQaLog()">
+              <option value="">全部</option>
+              <option value="character">角色资产</option>
+              <option value="location">场景资产</option>
+              <option value="prop">道具资产</option>
+              <option value="anchor">首帧锚点</option>
+              <option value="anchor_repair">锚点尾帧修复</option>
+              <option value="video">镜头成片</option>
+              <option value="rescan">重新质检</option>
+            </select>
+          </label>
+          <label>判定结果
+            <select v-model="qaStatus" @change="loadQaLog()">
+              <option value="">全部</option>
+              <option value="passed">通过</option>
+              <option value="failed">未通过</option>
+              <option value="unavailable">模型不可用</option>
+              <option value="budget_exhausted">预算耗尽</option>
+              <option value="stale">已过期</option>
+              <option value="skipped">已跳过</option>
+            </select>
+          </label>
+          <label v-if="qaRunIds.length">运行批次
+            <select v-model="qaRun" @change="loadQaLog()">
+              <option value="">全部</option>
+              <option v-for="run in qaRunIds" :key="run" :value="run">{{ run }}</option>
+            </select>
+          </label>
+          <button class="secondary" :disabled="qaLoading" @click="loadQaLog()">{{ qaLoading ? '刷新中…' : '🔄 刷新' }}</button>
+        </div>
+
+        <div v-if="qaLog" class="qa-archive-stats">
+          <span>通过 {{ qaLog.counts?.passed || 0 }}</span>
+          <span class="qa-fail">未通过 {{ (qaLog.counts?.failed || 0) }}</span>
+          <span>不可用 {{ qaLog.counts?.unavailable || 0 }}</span>
+          <span>校正 {{ qaLog.counts?.prompt_patch || 0 }}</span>
+          <span v-if="qaLog.counts?.budget_exhausted" class="qa-fail">预算阻断 {{ qaLog.counts.budget_exhausted }}</span>
+          <small v-if="qaLog.budget">质检预算：每次运行最多 {{ qaLog.budget.max_qa_calls_per_run }} 次模型调用</small>
+          <small v-if="qaLog.attempts">重试上限：资产 {{ qaLog.attempts.asset_attempts }} · 锚点 {{ qaLog.attempts.anchor_attempts }} · 镜头 {{ qaLog.attempts.shot_attempts }}</small>
+        </div>
+
+        <div v-if="qaLoading && !qaLog" class="empty compact"><span class="spinner"/><b>正在读取质检档案</b></div>
+        <div v-else-if="!qaLog?.entries?.length" class="empty compact">
+          <span>◇</span><b>还没有质检记录</b><small>生成正式版镜头或资产后，每次多模态判定都会出现在这里。</small>
+        </div>
+        <div v-else class="qa-archive-table-wrap">
+          <table class="qa-archive-table">
+            <thead><tr><th>时间</th><th>类型</th><th>对象</th><th>动作</th><th>判定</th><th>分数 / 摘要</th><th>模型</th></tr></thead>
+            <tbody>
+              <template v-for="(entry,i) in [...qaLog.entries].reverse()" :key="i">
+                <tr class="qa-row" :class="{active: qaExpanded.has(i)}" @click="toggleQaRow(i)">
+                  <td class="qa-time">{{ dateLabel(entry.ts) }}</td>
+                  <td>{{ qaScopeLabel(entry.scope) }}</td>
+                  <td><code>{{ entry.target_id || entry.target_kind || '—' }}</code><span v-if="entry.attempt !== null && entry.attempt !== undefined" class="qa-attempt-tag">#{{ entry.attempt }}</span></td>
+                  <td>{{ qaActionLabel(entry.action) }}</td>
+                  <td><span class="status-chip" :class="entry.status==='passed' ? 'status-ok' : (entry.status==='failed' ? 'status-fail' : '')">{{ qaStatusLabel(entry.status) }}</span></td>
+                  <td class="qa-brief">
+                    <template v-if="entry.metrics && Object.keys(entry.metrics).length">
+                      <span v-for="(v,k) in entry.metrics" :key="k" :class="Number(v)>=0.85?'score-ok':'score-bad'">{{ k }} {{ Number(v).toFixed(2) }}</span>
+                    </template>
+                    <span v-if="entry.critical_violations?.length" class="qa-fail">{{ entry.critical_violations[0] }}</span>
+                    <span v-else-if="entry.patch" class="qa-patch-brief">{{ entry.patch }}</span>
+                    <span v-else-if="entry.error" class="qa-fail">{{ entry.error }}</span>
+                  </td>
+                  <td class="qa-model-cell">{{ entry.model || '—' }}</td>
+                </tr>
+                <tr v-if="qaExpanded.has(i)" class="qa-detail-row">
+                  <td colspan="7">
+                    <pre class="qa-json">{{ JSON.stringify(entry, null, 2) }}</pre>
+                    <div v-if="entry.images?.length" class="qa-detail-images">
+                      <a v-for="(img,ii) in ((entry.images || []) as any[])" :key="ii" :href="storyFileUrl(img)" target="_blank" rel="noopener">
+                        <img :src="storyFileUrl(img)" :alt="`质检图片 ${ii+1}`">
+                      </a>
+                    </div>
+                  </td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
         </div>
       </section>
     </div>
@@ -1950,6 +2351,73 @@ watch(() => props.project, () => {
 /* Textarea */
 textarea { width: 100%; background: rgba(0,0,0,.25); border: 1px solid rgba(255,255,255,.08); color: #fff; border-radius: 8px; padding: .6rem; font-size: .85rem; resize: vertical; line-height: 1.6; }
 textarea:focus { border-color: rgba(185,173,255,.3); outline: none; }
+
+/* ===== 多模态质检（QA） ===== */
+.quality-chip.status-ok { background: rgba(85,214,165,.12); color: #55d6a5; }
+.quality-chip.status-fail { background: rgba(255,114,114,.12); color: #ff7272; }
+.qa-fail { color: #ff7272; }
+.qa-summary { display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; padding: .7rem 1rem; font-size: .85rem; }
+.qa-summary b { color: #b9adff; }
+.qa-editor { display: flex; flex-direction: column; gap: 1.2rem; padding-top: .4rem; }
+.qa-note { background: rgba(185,173,255,.06); border: 1px solid rgba(185,173,255,.16); border-radius: 10px; padding: .7rem .9rem; display: flex; flex-direction: column; gap: .3rem; }
+.qa-note b { color: #b9adff; font-size: .9rem; }
+.qa-note small, .qa-empty { color: rgba(255,255,255,.5); font-size: .78rem; }
+.qa-block { border: 1px solid rgba(255,255,255,.08); border-radius: 10px; padding: .8rem 1rem; display: flex; flex-direction: column; gap: .6rem; }
+.qa-block h4 { margin: 0; font-size: .92rem; color: rgba(255,255,255,.85); }
+.qa-block-bad { border-color: rgba(255,114,114,.35); background: rgba(255,114,114,.06); }
+.qa-block-bad small { color: rgba(255,255,255,.55); }
+.qa-attempt { border: 1px solid rgba(255,255,255,.08); border-left: 3px solid rgba(255,255,255,.15); border-radius: 8px; padding: .6rem .8rem; display: flex; flex-direction: column; gap: .45rem; }
+.qa-attempt.passed { border-left-color: #55d6a5; }
+.qa-attempt.failed { border-left-color: #ff7272; }
+.qa-attempt-head { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; font-size: .82rem; }
+.qa-attempt-head small { color: rgba(255,255,255,.45); }
+.qa-attempt-media { display: flex; gap: .6rem; align-items: flex-start; flex-wrap: wrap; }
+.qa-attempt-media video { width: 280px; max-width: 100%; border-radius: 8px; background: #000; }
+.qa-attempt-media img { width: 150px; max-width: 100%; border-radius: 8px; border: 1px solid rgba(255,255,255,.1); }
+.qa-metrics { display: flex; gap: .9rem; flex-wrap: wrap; font-size: .78rem; color: rgba(255,255,255,.55); }
+.qa-metrics b { margin-left: .15rem; }
+.score-ok { color: #55d6a5; }
+.score-bad { color: #ff7272; }
+.qa-list { margin: 0; padding-left: 1.1rem; display: flex; flex-direction: column; gap: .2rem; font-size: .8rem; color: rgba(255,255,255,.75); }
+.qa-list-bad li { color: #ff9a8a; }
+.qa-patch { background: rgba(244,201,93,.06); border: 1px solid rgba(244,201,93,.2); border-radius: 8px; padding: .5rem .7rem; }
+.qa-patch p { margin: .35rem 0 0; font-size: .8rem; line-height: 1.5; color: #f4c95d; word-break: break-word; }
+.qa-patch-active { border-color: rgba(85,214,165,.4); background: rgba(85,214,165,.06); }
+.qa-patch-active p { color: #55d6a5; }
+.qa-rejected { margin-top: .5rem; display: flex; flex-direction: column; gap: .5rem; }
+.qa-rejected > b { font-size: .82rem; color: rgba(255,255,255,.7); }
+.qa-thumb { cursor: default; }
+.qa-thumb figcaption { display: flex; flex-direction: column; gap: .25rem; padding: .35rem; font-size: .72rem; color: rgba(255,255,255,.55); }
+.asset-qa-block { border: 1px solid rgba(255,255,255,.08); border-radius: 10px; padding: .7rem .9rem; display: flex; flex-direction: column; gap: .5rem; }
+.asset-qa-block .qa-metrics { margin-top: .1rem; }
+.qa-meta { color: rgba(255,255,255,.45); font-size: .72rem; }
+.qa-rejected-card { border: 1px dashed rgba(255,114,114,.35); }
+.qa-reject-reason { display: block; font-size: .7rem; color: #ff9a8a; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+
+/* 质检档案弹窗 */
+.qa-archive { display: flex; flex-direction: column; gap: 1rem; max-height: 84vh; overflow: hidden; }
+.qa-archive-bar { display: flex; gap: 1rem; align-items: flex-end; flex-wrap: wrap; }
+.qa-archive-bar label { display: flex; flex-direction: column; gap: .25rem; font-size: .75rem; color: rgba(255,255,255,.55); }
+.qa-archive-bar select { background: rgba(0,0,0,.3); color: #fff; border: 1px solid rgba(255,255,255,.12); border-radius: 6px; padding: .35rem .5rem; min-width: 130px; }
+.qa-archive-stats { display: flex; gap: .9rem; align-items: center; flex-wrap: wrap; font-size: .8rem; color: rgba(255,255,255,.7); }
+.qa-archive-stats small { color: rgba(255,255,255,.45); margin-left: auto; }
+.qa-archive-table-wrap { overflow: auto; border: 1px solid rgba(255,255,255,.08); border-radius: 10px; }
+.qa-archive-table { width: 100%; border-collapse: collapse; font-size: .8rem; }
+.qa-archive-table th { position: sticky; top: 0; background: #17141f; text-align: left; padding: .5rem .6rem; color: rgba(255,255,255,.55); font-weight: 500; border-bottom: 1px solid rgba(255,255,255,.1); }
+.qa-archive-table td { padding: .5rem .6rem; border-bottom: 1px solid rgba(255,255,255,.05); vertical-align: top; }
+.qa-row { cursor: pointer; }
+.qa-row:hover td { background: rgba(255,255,255,.03); }
+.qa-row.active td { background: rgba(185,173,255,.07); }
+.qa-time { white-space: nowrap; color: rgba(255,255,255,.55); }
+.qa-attempt-tag { margin-left: .3rem; color: rgba(255,255,255,.45); }
+.qa-brief { max-width: 420px; }
+.qa-brief span { display: inline-block; margin-right: .6rem; }
+.qa-patch-brief { color: #f4c95d; }
+.qa-model-cell { color: rgba(255,255,255,.5); white-space: nowrap; }
+.qa-detail-row td { background: rgba(0,0,0,.25); }
+.qa-json { margin: 0; padding: .6rem; background: rgba(0,0,0,.35); border-radius: 8px; font-size: .72rem; line-height: 1.5; max-height: 260px; overflow: auto; white-space: pre-wrap; word-break: break-all; }
+.qa-detail-images { display: flex; gap: .5rem; flex-wrap: wrap; margin-top: .5rem; }
+.qa-detail-images img { width: 110px; height: 74px; object-fit: cover; border-radius: 6px; border: 1px solid rgba(255,255,255,.15); }
 
 /* Responsive */
 @media (max-width: 760px) {

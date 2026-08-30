@@ -3,6 +3,7 @@ import { computed, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { errorMessage } from '../api'
 import { useTaskStore } from '../stores/tasks'
+import { taskOperationLabel } from '../labels'
 import type { StudioTask } from '../types'
 
 const store = useTaskStore()
@@ -37,7 +38,7 @@ function timeLabel(task: StudioTask) {
   return new Date(seconds * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
 }
 function operationLabel(task: StudioTask) {
-  return String(task.operation || '').replace(/\./g, ' · ')
+  return taskOperationLabel(String(task.operation || ''))
 }
 async function manualRefresh() {
   actionError.value = ''

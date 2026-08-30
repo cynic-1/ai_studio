@@ -240,6 +240,8 @@ test.describe('可选生图模型：角色 · 场景 · 道具', () => {
   })
 
   test('不选模型时不覆盖任何配置', async ({ page }) => {
+    // 「重新生成全部」是破坏性批量操作，现在会先弹确认框；这里代替用户点「确定」。
+    page.once('dialog', dialog => dialog.accept())
     await openStoryPage(page, '世界')
     await page.locator('.section-actions button').filter({ hasText: /重新生成全部/ }).click()
     await expect.poll(() => taskPayloads.length).toBe(1)
