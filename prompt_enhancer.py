@@ -182,6 +182,67 @@ def _response_text(data: dict, protocol: str) -> str:
     return ""
 
 
+def _sse_text(stream_lines, protocol: str) -> str:
+    """Accumulate the assistant answer from an SSE stream (OpenAI chat,
+    OpenAI Responses, Anthropic Messages event shapes).
+
+    Streaming is what keeps long drama-directing calls alive: without it both
+    the client read timeout and the relay's gateway see one silent request,
+    and ~50 tok/s generations of 10k+ tokens die at HTTP 408 after minutes.
+    """
+    parts: list[str] = []
+    for raw in stream_lines:
+        line = raw.decode("utf-8", "replace").strip() if isinstance(raw, bytes) else raw.strip()
+        if not line or line.startswith(":"):
+            continue
+        if not line.startswith("data:"):
+            continue  # "event:"/"id:" bookkeeping lines
+        body = line[5:].strip()
+        if body == "[DONE]":
+            break
+        try:
+            event = json.loads(body)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("error"):
+            raise RuntimeError("LLM 流式返回错误：" +
+                               json.dumps(event["error"], ensure_ascii=False)[:200])
+        etype = str(event.get("type") or "")
+        if protocol == "openai":
+            choices = event.get("choices") or []
+            if choices:
+                content = (choices[0].get("delta") or {}).get("content")
+                if isinstance(content, str):
+                    parts.append(content)
+                elif isinstance(content, list):
+                    parts.extend(str(item.get("text", "")) for item in content
+                                 if isinstance(item, dict))
+        elif protocol == "responses":
+            if etype == "response.output_text.delta":
+                parts.append(str(event.get("delta") or ""))
+        else:  # anthropic messages
+            if etype == "content_block_delta":
+                delta = event.get("delta") or {}
+                if delta.get("type") == "text":
+                    parts.append(str(delta.get("text") or ""))
+            elif etype == "message_stop":
+                break
+    return "".join(parts).strip()
+
+
+def _read_llm_response(response, protocol: str) -> str:
+    """Decode one LLM HTTP response as SSE when it streams, JSON otherwise.
+
+    Some compatible providers ignore ``stream:true`` and answer with plain
+    JSON; falling back keeps them working instead of reporting empty text."""
+    ctype = (response.headers.get("Content-Type") or "").lower()
+    if "text/event-stream" in ctype or "stream" in ctype:
+        return _sse_text(response, protocol)
+    return _response_text(json.loads(response.read()), protocol)
+
+
 def _call_llm(system: str, user: str, operation_key: str | None = None) -> str:
     # Support Anthropic Messages, OpenAI Chat Completions, and OpenAI Responses.
     # Auto mode makes a root Base URL use Responses first, while a Base URL
@@ -252,12 +313,16 @@ def _call_llm(system: str, user: str, operation_key: str | None = None) -> str:
                     payload["max_tokens"] = max_tokens
             payload.update(_request_body_overrides(provider_extra))
             request_headers.update(headers)
+            if protocol == "openai":
+                # Long JSON generations take minutes; stream so every token is
+                # traffic (no idle sockets for gateways or the read timeout to
+                # kill). A provider's ``request_body`` can still force false.
+                payload.setdefault("stream", True)
             req = urllib.request.Request(
                 base_url + endpoint_path, data=json.dumps(payload).encode(),
-                headers=request_headers)
+                headers={**request_headers, "Accept": "text/event-stream"})
             with urllib.request.urlopen(req, timeout=timeout) as response:
-                data = json.loads(response.read())
-            out = _response_text(data, protocol)
+                out = _read_llm_response(response, protocol)
             if not out:
                 raise RuntimeError("LLM returned empty text")
             return out

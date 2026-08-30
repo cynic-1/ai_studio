@@ -13,6 +13,7 @@ in drama.py from these structures (that is what keeps the series consistent).
 import concurrent.futures
 import json
 import re
+import time
 
 import ai_config
 import prompt_enhancer as pe
@@ -77,6 +78,9 @@ def call_json(system: str, user: str, retries: int = 3,
                 raise ValueError(
                     f"LLM 调用失败或返回空文本（{last_raw[:300]}；已重试 {retries} 次）"
                 ) from e
+            # A gateway that just 408'd needs a breather; three instant-fire
+            # retries only pile onto the same congested backend.
+            time.sleep(min(30, 4 * (2 ** attempt)))
             continue
         if _looks_like_policy_refusal(last_raw):
             raise ProviderContentPolicyError(
@@ -198,6 +202,27 @@ def _collection(value, prefix: str) -> list[dict]:
     return []
 
 
+def _assign_missing_ids(items: list[dict], prefix: str) -> list[dict]:
+    """Give list-shaped collections an id, the same way characters get one.
+
+    A list from the model may carry names/descriptions only; every downstream
+    consumer looks entities up by id, so missing ones must be filled here.
+    """
+    used = {str(item["id"]).strip() for item in items
+            if isinstance(item.get("id"), str) and item["id"].strip()}
+    for index, item in enumerate(items, 1):
+        if isinstance(item.get("id"), str) and item["id"].strip():
+            continue
+        base, suffix = f"{prefix}_{index}", 2
+        candidate = base
+        while candidate in used:
+            candidate = f"{base}_{suffix}"
+            suffix += 1
+        item["id"] = candidate
+        used.add(candidate)
+    return items
+
+
 def _coerce_bible_contract(raw: dict, style_preset: str) -> dict:
     """Coerce common screenplay/page JSON variants into bible + script."""
     if not isinstance(raw, dict):
@@ -220,6 +245,8 @@ def _coerce_bible_contract(raw: dict, style_preset: str) -> dict:
     for item in props:
         item.setdefault("description", item.get("notes", ""))
         item.setdefault("sound", "")
+    _assign_missing_ids(locations, "loc")
+    _assign_missing_ids(props, "prop")
     normalized_characters = []
     used_char_ids = set()
     for index, item in enumerate(characters, 1):
@@ -506,21 +533,55 @@ def _beat_count(scenes: list[dict]) -> int:
 
 
 def _plan_chunks(script: dict, max_beats: int) -> list[list[dict]]:
-    """Group scenes into ordered chunks of at most ``max_beats`` beats.
+    """Group scenes into ORDERED chunks, balanced and at most ``max_beats`` beats.
 
     Scenes are never split across chunks: a half-directed scene would produce
     contradictory staging. A single scene larger than the budget stays its own
     chunk rather than being torn apart.
+
+    When the episode needs N chunks, greedy fill (e.g. 19+8 beats for a
+    27-beat script at max 24) leaves one request that is twice as slow as its
+    sibling and the first to trip relay-side gateway timeouts. Chunks run
+    concurrently, so wall time is the LARGEST chunk; we therefore binary-search
+    the smallest per-chunk budget that still fits the minimum chunk count and
+    pack greedily under it (27 beats -> 12+15 instead of 19+8).
     """
     scenes = [s for s in (script.get("scenes") or []) if isinstance(s, dict)]
     if max_beats <= 0 or not scenes:
         return []
+    sizes = [len(scene.get("beats") or []) for scene in scenes]
+    total = sum(sizes)
+
+    if max(sizes) > max_beats:
+        # An unsplittable scene already breaks the budget; keep the historical
+        # greedy behaviour instead of inventing a balancing rule for it.
+        limit = max_beats
+    else:
+        def pack_count(cap: int) -> int:
+            count, used = 1, 0
+            for size in sizes:
+                if used + size > cap:
+                    count += 1
+                    used = size
+                else:
+                    used += size
+            return count
+
+        wanted = pack_count(max_beats)  # fewest ordered chunks the cap allows
+        lo = max(1, -(-total // wanted)) if wanted else max_beats
+        limit = max_beats
+        while lo < limit:  # smallest cap that keeps the chunk count at `wanted`
+            mid = (lo + limit) // 2
+            if pack_count(mid) <= wanted:
+                limit = mid
+            else:
+                lo = mid + 1
+
     chunks: list[list[dict]] = []
     current: list[dict] = []
     current_beats = 0
-    for scene in scenes:
-        size = _beat_count([scene])
-        if current and current_beats + size > max_beats:
+    for scene, size in zip(scenes, sizes):
+        if current and current_beats + size > limit:
             chunks.append(current)
             current, current_beats = [], 0
         current.append(scene)
@@ -569,18 +630,23 @@ def _directed_chunk(chunk_system: str, user: str, retries: int,
 def generate_shots(bible: dict, script: dict, progress=None) -> dict:
     """Direct every story beat.
 
-    ``progress(done, total)`` is called as chunked requests settle, so a durable
-    task can show real activity during the one slow step of planning.
+    ``progress(done, total, sizes=None)`` is called as chunked requests settle,
+    so a durable task can show real activity during the one slow step of
+    planning. ``sizes`` carries the balanced per-chunk beat counts when the
+    episode is split across several requests.
     """
     op = ai_config.get("drama_shots")
     if not op.get("use_llm", True):
         raise RuntimeError("漫剧分镜生成已在 AI 操作配置中关闭（drama_shots.use_llm=false）")
     retries = int(op.get("retries", 3))
 
-    def report(done: int, total: int) -> None:
+    def report(done: int, total: int, sizes=None) -> None:
         if progress is not None:
             try:
-                progress(done, total)
+                if sizes is None:
+                    progress(done, total)
+                else:
+                    progress(done, total, sizes)
             except Exception:
                 pass
 
@@ -660,7 +726,8 @@ def generate_shots(bible: dict, script: dict, progress=None) -> dict:
 
     results: dict[int, list[dict]] = {}
     errors: list[str] = []
-    report(0, len(chunks))
+    chunk_sizes = [_beat_count(c) for c in chunks]
+    report(0, len(chunks), chunk_sizes)
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(concurrency, len(chunks)),
                                                thread_name_prefix="shots-plan") as pool:
         futures = {}
@@ -678,7 +745,7 @@ def generate_shots(bible: dict, script: dict, progress=None) -> dict:
         for future in concurrent.futures.as_completed(by_future):
             index = by_future[future]
             done += 1
-            report(done, len(chunks))
+            report(done, len(chunks), chunk_sizes)
             try:
                 results[index] = future.result()
             except ProviderContentPolicyError:

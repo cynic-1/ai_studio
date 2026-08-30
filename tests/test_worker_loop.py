@@ -56,5 +56,51 @@ class WorkerLoopTests(unittest.TestCase):
             self.assertFalse(supervisor.is_alive())
 
 
+class ShotsPlanProgressTests(unittest.TestCase):
+    def test_shots_plan_message_reports_elapsed_once_and_heartbeats(self):
+        """The 已用 N 秒 suffix must appear exactly once per message, and the
+        heartbeat must keep re-emitting it while a slow LLM chunk is running
+        (previously the UI froze on 「0/2 个分块（已用 0 秒）」 twice)."""
+        updates = []
+
+        def fake_update(task_id, **kwargs):
+            updates.append(kwargs)
+
+        def fake_plan(_pid, progress=None):
+            # Simulate the chunked directing pass: one early report, then a
+            # long silence inside the LLM call, then the packing report.
+            progress("shot_directing", "AI 导演进行中：已完成 0/2 个分块", 0, 2)
+            time.sleep(0.4)
+            progress("shot_packing", "AI 导演完成，开始排布镜头")
+            return {"shots": [{"id": "shot_001"}], "audit": {"ok": True}}
+
+        task = mock.Mock(id="task_plan")
+        project = mock.Mock(legacy_id="drama_abcd1234")
+        with mock.patch("backend.tasks._update", side_effect=fake_update), \
+             mock.patch("backend.tasks.dr.plan_shots", side_effect=fake_plan), \
+             mock.patch("backend.tasks._PLAN_HEARTBEAT_SECONDS", 0.05):
+            out = tasks._shots_plan(task, project, {})
+
+        self.assertEqual(out["audit"], {"ok": True})
+        messages = [u["message"] for u in updates if u.get("message")]
+        directing = [m for m in messages if "进行中" in m]
+        self.assertTrue(directing)
+        # never the old double-suffix, and exactly one suffix on every
+        # publish()-generated progress line
+        self.assertTrue(all(m.count("（已用") <= 1 for m in messages), messages)
+        self.assertTrue(all("（已用" in m for m in directing), directing)
+        # The heartbeat re-emitted the directing status even though progress()
+        # only reported it once — the elapsed timer keeps moving on its own.
+        self.assertGreater(len(directing), 1)
+        # Progress counters survive the heartbeat re-emits.
+        self.assertTrue(any(u.get("current") == 0 and u.get("total") == 2
+                            for u in updates
+                            if "进行中" in (u.get("message") or "")))
+        # After the step returns, the heartbeat thread must stop publishing.
+        count_after = len(updates)
+        time.sleep(0.25)
+        self.assertEqual(len(updates), count_after)
+
+
 if __name__ == "__main__":
     unittest.main()

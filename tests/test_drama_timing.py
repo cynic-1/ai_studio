@@ -553,5 +553,100 @@ class VisualQaContractTextTests(unittest.TestCase):
         self.assertEqual(scored["status"], "failed")
 
 
+class BibleEntityIdTests(unittest.TestCase):
+    """story.analyze must not die with KeyError: 'id' when the model returns
+    entities that only carry a name (observed live with id-less locations)."""
+
+    def test_run_bible_backfills_missing_entity_ids(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(drama, "PROJECTS", tmp):
+            meta = drama.create_project("缺失ID", "2d_comic", "")
+            pid = meta["id"]
+            fresh = {
+                "bible": {
+                    "style": {},
+                    "characters": [{"name": "甲", "appearance": "adult person",
+                                    "outfit": "plain clothes"}],
+                    "locations": [{"name": "咖啡馆", "description": "warm cafe interior"}],
+                    "props": [{"name": "红伞", "description": "red umbrella"}],
+                },
+                "script": {"scenes": [{"id": "scene_1", "location_id": "loc_01",
+                                        "character_ids": ["char_01"], "beats": []}]},
+            }
+            with mock.patch.object(drama.dllm, "generate_bible", return_value=fresh):
+                drama.run_bible(pid, "甲在咖啡馆的故事")
+            saved = drama._load_bible(pid)
+            for group in ("characters", "locations", "props"):
+                self.assertTrue(all(str(e.get("id") or "").strip()
+                                    for e in saved[group]), group)
+            # the location map still works after backfill (this is where the
+            # original crash happened, in _complete_cast_positions)
+            self.assertTrue(saved["locations"][0]["cast_positions"].get("char_01"))
+
+    def test_ensure_entity_ids_dedupes_and_skips_junk(self):
+        bible = {"characters": [{"name": "A"}, "junk", {"id": "   ", "name": "B"},
+                                {"id": "char_01", "name": "C"}],
+                 "locations": None, "props": "not-a-list"}
+        drama._ensure_entity_ids(bible)
+        ids = [c["id"] for c in bible["characters"]]
+        self.assertEqual(len(ids), 3)          # the string row was dropped
+        self.assertEqual(len(set(ids)), 3)     # every id unique
+        self.assertIn("char_01", ids)          # provided ids preserved
+        self.assertEqual(bible["locations"], [])
+        self.assertEqual(bible["props"], [])
+
+    def test_coerce_bible_contract_assigns_ids_to_locations_and_props(self):
+        import drama_llm
+        raw = {
+            "characters": [{"id": "char_a", "name": "甲"}],
+            "locations": [{"name": "Street", "notes": "rainy street"},
+                          {"id": "loc_x", "name": "Bar"}],
+            "props": [{"name": "Lantern"}],
+            "scenes": [{"id": "scene_1", "location": "Street", "characters": ["char_a"],
+                        "beats": [{"action": "甲 walks home"}]}],
+        }
+        out = drama_llm._coerce_bible_contract(raw, "2d_comic")
+        locations = out["bible"]["locations"]
+        self.assertTrue(all(str(loc.get("id") or "").strip() for loc in locations))
+        self.assertIn("loc_x", {loc["id"] for loc in locations})
+        self.assertTrue(str(out["bible"]["props"][0]["id"]).startswith("prop_"))
+        self.assertEqual(out["script"]["scenes"][0]["location_id"],
+                         locations[0]["id"])
+
+
+class ShotPlanChunkBalanceTests(unittest.TestCase):
+    """Chunks are directed concurrently, so the LARGEST chunk sets the wall
+    time. Greedy fill used to produce 19+8 for a 27-beat script at max 24 —
+    one oversized request that relay gateways kill with HTTP 408."""
+
+    @staticmethod
+    def _script(*sizes):
+        return {"scenes": [{"id": f"scene_{i}", "beats": [{}] * n}
+                           for i, n in enumerate(sizes)]}
+
+    def test_balances_two_chunks_of_a_27_beat_script(self):
+        import drama_llm
+        chunks = drama_llm._plan_chunks(self._script(6, 6, 7, 8), 24)
+        sizes = [sum(len(s["beats"]) for s in c) for c in chunks]
+        self.assertEqual(sizes, [12, 15])          # not the old [19, 8]
+        self.assertLessEqual(max(sizes), 24)       # never over the cap
+
+    def test_keeps_scene_order_and_never_splits_a_scene(self):
+        import drama_llm
+        chunks = drama_llm._plan_chunks(self._script(3, 4, 5, 6, 7, 8), 13)
+        flat = [s["id"] for c in chunks for s in c]
+        self.assertEqual(flat, [f"scene_{i}" for i in range(6)])
+        self.assertTrue(all(sum(len(s["beats"]) for s in c) <= 13 for c in chunks))
+
+    def test_oversized_scene_stays_its_own_chunk(self):
+        import drama_llm
+        chunks = drama_llm._plan_chunks(self._script(25, 5), 24)
+        self.assertEqual([sum(len(s["beats"]) for s in c) for c in chunks], [25, 5])
+
+    def test_single_small_script_stays_one_chunk(self):
+        import drama_llm
+        chunks = drama_llm._plan_chunks(self._script(5), 24)
+        self.assertEqual([sum(len(s["beats"]) for s in c) for c in chunks], [5])
+
+
 if __name__ == "__main__":
     unittest.main()

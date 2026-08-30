@@ -142,6 +142,10 @@ class StoryOperationInput(BaseModel):
     quality: Literal["draft", "final"] = "final"
 
 
+class StoryQaRescanInput(BaseModel):
+    include_shots: bool = True
+
+
 class AssetGenerateInput(BaseModel):
     kind: Literal["character", "location", "prop", "all"] = "all"
     target_id: str | None = None
@@ -181,7 +185,7 @@ class ShotKeyframeGenerateInput(BaseModel):
 TaskInput = Annotated[
     PromptOptimizeInput | VideoGenerateInput | StoryAnalyzeInput | StoryOperationInput |
     TimelineRenderInput | ShotPromptAdjustInput | ShotRegenerateInput |
-    ShotKeyframeGenerateInput,
+    ShotKeyframeGenerateInput | StoryQaRescanInput,
     Field(union_mode="left_to_right"),
 ]
 
@@ -191,7 +195,7 @@ class TaskCreate(BaseModel):
         "prompt.optimize", "video.generate", "story.analyze", "shots.plan",
         "shots.generate", "shots.anchors", "asset.generate", "timeline.render",
         "shot.prompt.adjust", "shot.regenerate", "shot.keyframe.generate",
-        "story.consistency.audit", "story.consistency.repair",
+        "story.consistency.audit", "story.consistency.repair", "story.qa.rescan",
     ]
     inputs: dict[str, Any] = Field(default_factory=dict)
     config_overrides: dict[str, Any] = Field(default_factory=dict)
@@ -215,6 +219,7 @@ class TaskCreate(BaseModel):
             "shot.keyframe.generate": ShotKeyframeGenerateInput,
             "story.consistency.audit": StoryOperationInput,
             "story.consistency.repair": StoryOperationInput,
+            "story.qa.rescan": StoryQaRescanInput,
         }.get(operation)
         return model.model_validate(value).model_dump() if model else value
 

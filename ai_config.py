@@ -322,7 +322,7 @@ OPERATIONS = [
         "key": "drama_consistency",
         "name": "漫剧：自动一致性控制",
         "group": "漫剧流水线参数",
-        "description": "最终版的资产、首帧和成片自动质检门槛与重试预算。",
+        "description": "最终版的资产、首帧和成片自动质检门槛与重试预算。每一次质检判定都会写入项目「质检档案」，在网站可查。",
         "fields": {
             "strict_final": {"type": "bool", "default": True, "help": "最终版在视觉质检未通过时阻止继续生成。"},
             "asset_attempts": {"type": "number", "default": 3, "help": "单项资产最多自动生成候选次数。"},
@@ -330,6 +330,12 @@ OPERATIONS = [
             "shot_attempts": {"type": "number", "default": 2, "help": "单镜最终成片最多自动尝试次数。"},
             "identity_threshold": {"type": "number", "default": 0.9, "help": "人物身份与服装最低分。"},
             "scene_threshold": {"type": "number", "default": 0.85, "help": "场景与连续性最低分。"},
+            "max_qa_calls_per_run": {"type": "number", "default": 60,
+                                     "help": "单次生成运行允许调用视觉质检模型的最大次数"
+                                           "（镜头运行、资产批量、重新质检各计一次运行）。"
+                                           "超出后不再调用模型，相关镜头直接阻断，防止质检误判时浪费资源。"},
+            "qa_patch_max_chars": {"type": "number", "default": 300,
+                                   "help": "镜头成片质检未通过时，追加到下一次生成的提示词校正段的最大字符数。"},
         },
     },
     {

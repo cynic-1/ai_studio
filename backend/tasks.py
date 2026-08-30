@@ -44,6 +44,7 @@ STORY_PIPELINE_OPERATIONS = {
     "asset.generate", "shots.plan", "shots.anchors", "shots.generate",
     "shot.prompt.adjust", "shot.regenerate", "shot.keyframe.generate",
     "timeline.render", "story.consistency.audit", "story.consistency.repair",
+    "story.qa.rescan",
 }
 
 # Map user-facing asset kinds from the v3 UI/API to the internal drama kinds.
@@ -566,19 +567,51 @@ def _story_analyze(task: StudioTask, project: StudioProject, inputs: dict) -> di
     return {"legacy_id": legacy_id, "stage": "assets", "bible": out.get("bible"), "script": out.get("script")}
 
 
+# How often the shot-planning heartbeat re-emits the task message so the
+# displayed "已用 N 秒" advances even while a long LLM chunk is still running.
+_PLAN_HEARTBEAT_SECONDS = 15.0
+
+
 def _shots_plan(task: StudioTask, project: StudioProject, _inputs: dict) -> dict:
     if not project.legacy_id:
         raise ValueError("请先完成故事解析")
     started = time.time()
-    _update(task.id, status="running", stage="shot_planning",
-            message="AI 正在按对白时长、动作复杂度和连续性规划镜头")
+    initial = "AI 正在按对白时长、动作复杂度和连续性规划镜头"
+    _update(task.id, status="running", stage="shot_planning", message=initial)
+    state = {"stage": "shot_planning", "message": initial,
+             "current": None, "total": None}
+
+    def publish() -> None:
+        _update(task.id, stage=state["stage"],
+                message=f"{state['message']}（已用 {int(time.time() - started)} 秒）",
+                current=state["current"], total=state["total"])
 
     def report(stage: str, message: str, done=None, total=None) -> None:
-        _update(task.id, stage=stage,
-                message=f"{message}（已用 {int(time.time() - started)} 秒）",
-                current=done, total=total)
+        state.update(stage=stage, message=message)
+        if done is not None:
+            state["current"] = done
+        if total is not None:
+            state["total"] = total
+        publish()
 
-    out = dr.plan_shots(project.legacy_id, progress=report)
+    stop_hb = threading.Event()
+
+    def heartbeat() -> None:
+        # One directing chunk is a single LLM request that can run for minutes;
+        # progress() only fires when a chunk settles. Re-emit the latest state
+        # periodically so the elapsed timer ticks instead of freezing at 0 秒.
+        while not stop_hb.wait(_PLAN_HEARTBEAT_SECONDS):
+            try:
+                publish()
+            except Exception:
+                return
+
+    hb = threading.Thread(target=heartbeat, name=f"plan-hb-{task.id}", daemon=True)
+    hb.start()
+    try:
+        out = dr.plan_shots(project.legacy_id, progress=report)
+    finally:
+        stop_hb.set()
     return {"shots": out["shots"], "audit": out["audit"]}
 
 
@@ -701,6 +734,7 @@ def _shots_generate(task: StudioTask, project: StudioProject, inputs: dict) -> d
             raise ValueError(f"未知的镜头 ID: {unknown}")
     max_iterations = 10000  # Safety bound (~8 hours at 3s intervals)
     iteration = 0
+    qa_cursor = 0.0
     while iteration < max_iterations:
         iteration += 1
         shots = dr._load_shots(project.legacy_id)
@@ -710,8 +744,29 @@ def _shots_generate(task: StudioTask, project: StudioProject, inputs: dict) -> d
         done = sum(s.get("status") == "done" for s in wanted)
         failed = [s for s in wanted if s.get("status") in {"error", "blocked"}]
         stage_label = "低清调试版" if quality == "draft" else "高清正式版"
-        _update(task.id, current=done, total=len(wanted),
-                message=f"正在生成{stage_label}：已完成 {done}/{len(wanted)}")
+        message = f"正在生成{stage_label}：已完成 {done}/{len(wanted)}"
+        # Surface the newest 质检 step in the task row itself: which target was
+        # judged, what the multimodal model decided, and whether the pipeline
+        # is auto-retrying. Detailed per-attempt data lives in the QA 档案.
+        try:
+            recent = [entry for entry in dr._qa_log_entries(project.legacy_id, limit=25)
+                      if float(entry.get("ts") or 0) > qa_cursor
+                      and entry.get("action") in ("judge", "prompt_patch", "budget_exhausted")]
+            if recent:
+                qa_cursor = max(float(entry.get("ts") or 0) for entry in recent)
+                latest = recent[-1]
+                if latest.get("action") == "prompt_patch":
+                    message += f"｜质检修正：{latest.get('target_id') or latest.get('scope')} 提示词已按质检意见调整"
+                elif latest.get("action") == "budget_exhausted":
+                    message += f"｜质检预算耗尽：{latest.get('target_id') or latest.get('scope')}"
+                else:
+                    verdict = {"passed": "通过", "failed": "未通过"}.get(
+                        str(latest.get("status")), str(latest.get("status") or "未知"))
+                    message += (f"｜质检 {latest.get('target_id') or latest.get('scope')}"
+                                f"：{verdict}")
+        except Exception:
+            pass
+        _update(task.id, current=done, total=len(wanted), message=message)
         if _cancel_requested(task.id):
             dr.RUNNER.stop(project.legacy_id)
             raise InterruptedError("已停止后续镜头；当前镜头完成后流程结束")
@@ -1038,6 +1093,10 @@ def execute(task_id: str) -> None:
     # heartbeat the recovery sweep re-queues the task mid-flight and a second
     # worker pays for the same expensive AI call again.
     lease_stop = _start_lease_heartbeat(task.id)
+    # Every vision-judge call made by this task (directly or by handlers it
+    # invokes) is billed to the task id, so the QA log records *which* durable
+    # request performed each judgement and the per-run budget is airtight.
+    qa_run_token = dr._QA_RUN_ID.set(task.id)
     try:
         if not project:
             raise ValueError("项目已不存在")
@@ -1069,6 +1128,13 @@ def execute(task_id: str) -> None:
             result = dr.consistency_audit(project.legacy_id, apply=True)
         elif task.operation == "story.consistency.repair":
             result = _repair_story_consistency(task, project)
+        elif task.operation == "story.qa.rescan":
+            if not project.legacy_id:
+                raise ValueError("请先完成故事解析")
+            _update(task.id, status="running", stage="qa_rescan",
+                    message="正在用多模态质检模型复检已挂载的图片与已批准的镜头成片")
+            result = dr.rescan_qa(project.legacy_id,
+                                  include_shots=bool(inputs.get("include_shots", True)))
         elif task.operation == "shot.prompt.adjust":
             if not project.legacy_id:
                 raise ValueError("项目还没有可调整的分镜")
@@ -1125,6 +1191,7 @@ def execute(task_id: str) -> None:
         # Stop renewing only after the terminal update above has landed, so the
         # row can never be left active-but-unleased mid-transition.
         lease_stop.set()
+        dr._QA_RUN_ID.reset(qa_run_token)
         ai_config.reset_runtime_overrides(config_token)
         legacy_store.reset_current_user(token)
 

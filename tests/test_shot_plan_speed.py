@@ -164,11 +164,16 @@ class ChunkedShotPlanningTests(unittest.TestCase):
         with self._route(max_beats_per_call=6, concurrency=3), \
                 mock.patch.object(dllm.pe, "_call_llm", side_effect=fake):
             dllm.generate_shots(BIBLE, make_script(3, 5),
-                                progress=lambda done, total: events.append((done, total)))
+                                progress=lambda done, total, sizes=None:
+                                events.append((done, total, sizes)))
 
-        self.assertEqual(events[0], (0, 3), "an opening 0/N publishes the total")
-        self.assertEqual([done for done, _ in events[1:]], [1, 2, 3])
-        self.assertTrue(all(total == 3 for _, total in events))
+        self.assertEqual(events[0][:2], (0, 3), "an opening 0/N publishes the total")
+        self.assertEqual([e[0] for e in events[1:]], [1, 2, 3])
+        self.assertTrue(all(total == 3 for _, total, _ in events))
+        # every chunked report carries the balanced per-chunk beat counts so
+        # the UI can show what the concurrent requests actually are
+        self.assertTrue(all(e[2] == [5, 5, 5] for e in events),
+                        "sizes published with every chunked report")
 
     def test_missing_beats_fail_loudly_instead_of_planning_a_subset(self):
         def fake(system, user, retries=3, operation_key=None):

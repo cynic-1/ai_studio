@@ -59,6 +59,156 @@ FONT_CANDIDATES = [
 ]
 CONSISTENCY_SCHEMA_VERSION = 2
 
+# ---------------------------------------------------------------------------
+# durable visual-QA audit trail ("质检档案")
+#
+# Every vision-judge call, every automatic prompt correction and every budget
+# stop is appended to projects/<id>/qa_log.jsonl so a bug report can be
+# reconstructed from the website alone: who judged what, with which model,
+# which verdict, which images, and what was patched for the next attempt.
+# ---------------------------------------------------------------------------
+QA_LOG_NAME = "qa_log.jsonl"
+QA_LOG_MAX_BYTES = 2 * 1024 * 1024   # compaction trigger
+QA_LOG_KEEP_LINES = 1500             # newest records kept on rewrite
+_QA_LOG_LOCK = threading.Lock()
+_QA_RUN_ID: "contextvars.ContextVar[str | None]" = contextvars.ContextVar(
+    "h3_qa_run_id", default=None)
+
+
+class qa_run_context:
+    """Bind every vision-judge call made inside to one budgeted run id.
+
+    The budget (drama_consistency.max_qa_calls_per_run) counts judge records
+    sharing this run id, so a single user action can never issue an unbounded
+    number of vision-model calls even across the runner / batch / rescan
+    threads that cooperate on one request.
+    """
+
+    def __init__(self, run_id: str):
+        self.run_id = str(run_id)
+        self._token = None
+
+    def __enter__(self) -> str:
+        self._token = _QA_RUN_ID.set(self.run_id)
+        return self.run_id
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        if self._token is not None:
+            _QA_RUN_ID.reset(self._token)
+            self._token = None
+        return False
+
+
+def current_qa_run_id() -> str | None:
+    return _QA_RUN_ID.get()
+
+
+def _qa_log_file(pid: str) -> str:
+    return os.path.join(project_dir(pid), QA_LOG_NAME)
+
+
+def _qa_log_append(pid: str, entry: dict) -> None:
+    """Append one QA record. Never raises: a logging problem must not change
+    the QA verdict that the pipeline is about to act on."""
+    entry = dict(entry)
+    entry.setdefault("ts", time.time())
+    entry.setdefault("run_id", _QA_RUN_ID.get())
+    line = json.dumps(entry, ensure_ascii=False, default=str)
+    try:
+        with _QA_LOG_LOCK:
+            path = _qa_log_file(pid)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+            if os.path.getsize(path) > QA_LOG_MAX_BYTES:
+                with open(path, "r", encoding="utf-8") as handle:
+                    lines = handle.readlines()
+                tmp = path + ".compact.tmp"
+                with open(tmp, "w", encoding="utf-8") as handle:
+                    handle.writelines(lines[-QA_LOG_KEEP_LINES:])
+                os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _qa_log_entries(pid: str, limit: int = 2000) -> list[dict]:
+    """Read the newest QA records (oldest → newest). Corrupt lines are skipped."""
+    path = _qa_log_file(pid)
+    if not os.path.isfile(path):
+        return []
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            lines = handle.readlines()[-max(1, int(limit)):]
+    except OSError:
+        return []
+    entries: list[dict] = []
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(item, dict):
+            entries.append(item)
+    return entries
+
+
+def read_qa_log(pid: str, scope: str | None = None, target_id: str | None = None,
+                status: str | None = None, run_id: str | None = None,
+                action: str | None = None, limit: int = 200) -> dict:
+    """Filter the durable QA trail for the website 「质检档案」 panel."""
+    entries = _qa_log_entries(pid)
+    counts: dict[str, int] = {}
+    for item in entries:
+        key = str(item.get("status") or item.get("action") or "unknown")
+        counts[key] = counts.get(key, 0) + 1
+    filtered = []
+    for item in entries:
+        if scope and item.get("scope") != scope:
+            continue
+        if target_id and str(item.get("target_id") or "") != str(target_id):
+            continue
+        if status and item.get("status") != status:
+            continue
+        if run_id and item.get("run_id") != run_id:
+            continue
+        if action and item.get("action") != action:
+            continue
+        filtered.append(item)
+    try:
+        window = max(1, min(int(limit or 200), 1000))
+    except (TypeError, ValueError):
+        window = 200
+    return {"entries": filtered[-window:], "counts": counts, "total": len(filtered),
+            "window": len(entries)}
+
+
+def _qa_judges_used(pid: str, run_id: str) -> int:
+    """Vision-model calls already billed to this run."""
+    return sum(1 for item in _qa_log_entries(pid)
+               if item.get("run_id") == run_id and item.get("action") == "judge")
+
+
+def _qa_relative_images(pid: str | None, paths: list[str]) -> list[str]:
+    out = []
+    if not pid:
+        return out
+    root = project_dir(pid)
+    for path in paths:
+        if not path:
+            continue
+        try:
+            out.append(os.path.relpath(path, root))
+        except ValueError:
+            continue
+    return out
+
+
+def _qa_budget_limit() -> int:
+    return max(1, int(_consistency_number("max_qa_calls_per_run", 60)))
+
 
 def _consistency_config() -> dict:
     try:
@@ -104,6 +254,20 @@ def _entity_contract(bible: dict, kind: str, entry: dict) -> dict:
 def _stable_hash(value: object) -> str:
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
                                      separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _file_sha256(path: str) -> str | None:
+    """Content fingerprint for asset versions/candidates. The QA candidate
+    loop references it while recording rejected files, so a missing helper
+    here would turn every rejection into a spurious generation failure."""
+    try:
+        digest = hashlib.sha256()
+        with open(path, "rb") as handle:
+            for block in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(block)
+        return digest.hexdigest()
+    except OSError:
+        return None
 
 
 # Entity visual contracts are re-derived on every preflight, audit and asset
@@ -226,10 +390,53 @@ def _qa_result(raw: dict | None, *, scope: str) -> dict:
     }
 
 
+def _qa_judge_identity() -> dict:
+    """Which provider/model is actually judging. Recorded with every verdict so
+    a wrong-model misjudgement is traceable from the website alone."""
+    try:
+        cfg = pe.llm_config("drama_visual_qa") or {}
+        return {"provider_id": cfg.get("provider_id"), "model": cfg.get("model")}
+    except Exception:
+        return {}
+
+
 def _visual_qa(scope: str, contract: dict, candidate_path: str,
-               reference_paths: list[str | dict] | None = None) -> dict:
-    """Judge a candidate against canonical facts; missing judge fails closed."""
+               reference_paths: list[str | dict] | None = None, *,
+               pid: str | None = None, target_kind: str = "", target_id: str = "",
+               attempt: int | None = None, prompt: str | None = None) -> dict:
+    """Judge a candidate against canonical facts; missing judge fails closed.
+
+    Every call — including budget stops and transport errors — leaves one
+    append-only record in the project QA log, and the run-level vision-call
+    budget makes the loop self-limiting.
+    """
+    run_id = _QA_RUN_ID.get()
+    identity = _qa_judge_identity()
+    base_record = {
+        "action": "judge", "scope": scope, "target_kind": target_kind or scope,
+        "target_id": target_id, "attempt": attempt,
+        "images": _qa_relative_images(pid, [candidate_path] + [
+            (item.get("path") or item.get("file") or "") if isinstance(item, dict) else item
+            for item in (reference_paths or [])]),
+        "prompt_excerpt": (str(prompt or "")[:300] or None),
+        "provider_id": identity.get("provider_id"), "model": identity.get("model"),
+    }
+    if pid and run_id and _qa_judges_used(pid, run_id) >= _qa_budget_limit():
+        # Budget first: a spinning judge must never burn more calls just to
+        # say "no". The caller's fail-closed rules then block the pipeline.
+        _qa_log_append(pid, {**base_record, "action": "budget_exhausted",
+                             "status": "failed",
+                             "critical_violations": ["qa_budget_exhausted"],
+                             "budget": _qa_budget_limit()})
+        return {"status": "failed", "scope": scope, "metrics": {},
+                "critical_violations": ["qa_budget_exhausted"],
+                "repair_directives": [],
+                "budget": _qa_budget_limit(), **identity, "checked_at": time.time()}
     if not pe.vision_available("drama_visual_qa"):
+        if pid:
+            _qa_log_append(pid, {**base_record, "action": "unavailable",
+                                 "status": "unavailable",
+                                 "critical_violations": ["drama_visual_qa_not_configured"]})
         return {"status": "unavailable", "scope": scope,
                 "critical_violations": ["drama_visual_qa_not_configured"],
                 "checked_at": time.time()}
@@ -241,11 +448,11 @@ def _visual_qa(scope: str, contract: dict, candidate_path: str,
         if isinstance(item, dict):
             path = item.get("path") or item.get("file")
             role = str(item.get("role") or "reference")
-            target_id = str(item.get("target_id") or "")
+            target_id_ref = str(item.get("target_id") or "")
         else:
-            path, role, target_id = item, "reference", ""
+            path, role, target_id_ref = item, "reference", ""
         if path and os.path.isfile(path):
-            refs.append({"path": path, "role": role, "target_id": target_id})
+            refs.append({"path": path, "role": role, "target_id": target_id_ref})
     images = [candidate_path, *[ref["path"] for ref in refs]]
     system = (
         "You are a strict visual continuity inspector. Return JSON only with keys: "
@@ -288,11 +495,28 @@ def _visual_qa(scope: str, contract: dict, candidate_path: str,
             "video": "all sampled frames preserve identity, wardrobe, scene and continuous physical state",
         }.get(scope, "match the canonical contract"),
     }, ensure_ascii=False)
+    started = time.time()
+    verdict: dict
     try:
-        return _qa_result(pe.call_vision_json(system, user, images, "drama_visual_qa"), scope=scope)
+        verdict = _qa_result(pe.call_vision_json(system, user, images, "drama_visual_qa"),
+                             scope=scope)
     except Exception as exc:
-        return {"status": "unavailable", "scope": scope,
-                "critical_violations": [f"visual_qa_error:{exc}"], "checked_at": time.time()}
+        verdict = {"status": "unavailable", "scope": scope,
+                   "critical_violations": [f"visual_qa_error:{exc}"],
+                   "checked_at": time.time()}
+    verdict.update(identity)
+    if pid:
+        _qa_log_append(pid, {
+            **base_record,
+            "status": verdict.get("status"),
+            "metrics": verdict.get("metrics") or {},
+            "critical_violations": (verdict.get("critical_violations") or [])[:8],
+            "repair_directives": (verdict.get("repair_directives") or [])[:8],
+            "duration_ms": int((time.time() - started) * 1000),
+            "error": (str((verdict.get("critical_violations") or [""])[0])[:300]
+                      if verdict.get("status") == "unavailable" else None),
+        })
+    return verdict
 
 
 def _anchor_qa_contract(shot: dict, *, continuity_mode: str | None = None,
@@ -1035,6 +1259,38 @@ def _default_cast_position(bible: dict, loc: dict, char_id: str,
             f"from the camera and from the other characters")
 
 
+def _ensure_entity_ids(bible: dict) -> dict:
+    """Guarantee every bible entity carries a usable ``id``.
+
+    Some LLM variants return characters/locations/props keyed only by name,
+    which used to kill ``story.analyze`` with a KeyError deep inside the
+    pipeline. Drop non-dict rows and assign deterministic ids (derived from
+    the entity name when possible) so every downstream lookup-by-id works.
+    """
+    for prefix, key in (("char", "characters"), ("loc", "locations"),
+                        ("prop", "props")):
+        items = bible.get(key)
+        if not isinstance(items, list):
+            items = []
+        bible[key] = items
+        items[:] = [item for item in items if isinstance(item, dict)]
+        used = {str(item.get("id")).strip() for item in items
+                if isinstance(item.get("id"), str) and str(item.get("id")).strip()}
+        for index, item in enumerate(items, 1):
+            if isinstance(item.get("id"), str) and item["id"].strip():
+                continue
+            name = str(item.get("name") or "")
+            slug = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")[:24]
+            base = f"{prefix}_{slug}" if slug else f"{prefix}_{index:02d}"
+            candidate, suffix = base, 2
+            while candidate in used:
+                candidate = f"{base}_{suffix}"
+                suffix += 1
+            item["id"] = candidate
+            used.add(candidate)
+    return bible
+
+
 def _complete_cast_positions(bible: dict, script: dict) -> dict:
     """Guarantee every scene participant has a locked position in its location.
 
@@ -1042,7 +1298,8 @@ def _complete_cast_positions(bible: dict, script: dict) -> dict:
     from every shot and is the root cause of position drift. Missing entries are
     filled deterministically here so staging never depends on an optional field.
     """
-    locs = {l["id"]: l for l in bible.get("locations", [])}
+    locs = {l["id"]: l for l in bible.get("locations", [])
+            if isinstance(l, dict) and l.get("id")}
     for scene in script.get("scenes", []):
         loc = locs.get(scene.get("location_id"))
         if not loc:
@@ -1528,6 +1785,7 @@ def run_bible(pid: str, novel: str) -> dict:
                               content_mode=meta.get("content_mode", "normal"))
     bible = raw.get("bible") or {}
     script = raw.get("script") or {}
+    _ensure_entity_ids(bible)
     if not bible.get("characters") or not script.get("scenes"):
         raise ValueError("LLM bible/script incomplete: " + json.dumps(raw, ensure_ascii=False)[:400])
 
@@ -1989,7 +2247,9 @@ def generate_asset_image(pid: str, kind: str, target_id: str, extra: str = "",
                                   reference_images=references, operation_key="image_client")
             else:
                 ig.generate_image(prompt, temp_local, size=image_size, operation_key="image_client")
-            qa = _visual_qa(visual_kind, contract, temp_local)
+            qa = _visual_qa(visual_kind, contract, temp_local,
+                            pid=pid, target_kind=kind, target_id=target_id,
+                            attempt=attempt, prompt=prompt)
             version = time.time()
             version_slug = f"{version:.6f}".replace(".", "_")
             stem, ext = os.path.splitext(save_name)
@@ -2002,12 +2262,28 @@ def generate_asset_image(pid: str, kind: str, target_id: str, extra: str = "",
                     "prompt": prompt, "spec_hash": spec_hash, "qa": qa,
                     "content_sha256": _file_sha256(rejected_local), "status": "rejected",
                 })
+                if "qa_budget_exhausted" in [str(v) for v in (qa.get("critical_violations") or [])]:
+                    raise RuntimeError("质检预算耗尽（max_qa_calls_per_run），已停止本资产的生成与重试")
                 # Keep repair instructions factual and bounded; do not let a
                 # failing judge rewrite the canonical asset definition.
                 directives = "; ".join(qa.get("repair_directives") or [])
                 if directives:
-                    prompt = prompt + f" Strict correction for this retry: {directives}."
+                    try:
+                        patch_limit = max(60, int(_consistency_number("qa_patch_max_chars", 300)))
+                    except (TypeError, ValueError):
+                        patch_limit = 300
+                    text = f"Strict correction for this retry: {directives}."
+                    if len(text) > patch_limit:
+                        text = text[:patch_limit].rstrip(" ,;") + "."
+                    prompt = prompt + " " + text
                     request_body["prompt"] = prompt
+                    _qa_log_append(pid, {"action": "prompt_patch", "scope": visual_kind,
+                                         "target_kind": kind, "target_id": target_id,
+                                         "attempt": attempt, "status": qa.get("status"),
+                                         "metrics": qa.get("metrics") or {},
+                                         "patch": text[:400],
+                                         "critical_violations": (qa.get("critical_violations") or [])[:8],
+                                         "repair_directives": (qa.get("repair_directives") or [])[:8]})
                 continue
             versioned_name = f"{stem}.{version_slug}{ext}"
             versioned_local = os.path.join(assets, versioned_name)
@@ -2047,7 +2323,10 @@ def generate_asset_image(pid: str, kind: str, target_id: str, extra: str = "",
                     "target_id": target_id, "prompt": prompt, "request": generation_request,
                     "references": reference_meta, "version": version,
                     "qa": qa, "versions": (previous_versions + [new_version])[-10:]}
-        raise RuntimeError("资产候选未通过视觉一致性质检")
+        last_violations = ((candidate_history[-1].get("qa") or {}).get("critical_violations")
+                           if candidate_history else None) or []
+        raise RuntimeError("资产候选未通过视觉一致性质检（详见质检档案与候选历史）"
+                           + (f"：{str(last_violations[0])[:120]}" if last_violations else ""))
     except Exception as e:
         failed = dict(generation_request)
         failed.update({"failed_at": time.time(), "error": str(e),
@@ -2121,6 +2400,9 @@ def _asset_batch_worker(job_id: str, pid: str, kinds: list[str], force: bool,
     """
     ctx_token = None
     ai_token = ai_config.set_runtime_overrides(runtime_snapshot or {})
+    # The whole batch counts as one QA budget run; child threads re-set this
+    # below because contextvars do not cross ThreadPoolExecutor boundaries.
+    qa_token = _QA_RUN_ID.set(job_id)
     try:
         bible = _load_bible(pid)
         meta = _load_meta(pid) or {}
@@ -2156,6 +2438,7 @@ def _asset_batch_worker(job_id: str, pid: str, kinds: list[str], force: bool,
             # project's current user so adult/provider overrides remain correct.
             child_ai_token = ai_config.set_runtime_overrides(runtime_snapshot or {})
             child_ctx_token = None
+            child_qa_token = _QA_RUN_ID.set(job_id)
             try:
                 try:
                     import studio_store
@@ -2180,6 +2463,7 @@ def _asset_batch_worker(job_id: str, pid: str, kinds: list[str], force: bool,
                         studio_store.reset_current_user(child_ctx_token)
                     except Exception:
                         pass
+                _QA_RUN_ID.reset(child_qa_token)
                 ai_config.reset_runtime_overrides(child_ai_token)
 
         with ThreadPoolExecutor(max_workers=max_workers,
@@ -2225,6 +2509,7 @@ def _asset_batch_worker(job_id: str, pid: str, kinds: list[str], force: bool,
             if job_id in _ASSET_BATCH_JOBS:
                 _ASSET_BATCH_JOBS[job_id].update(status="error", error=str(e))
     finally:
+        _QA_RUN_ID.reset(qa_token)
         if ctx_token is not None:
             try:
                 import studio_store
@@ -2492,16 +2777,14 @@ def plan_shots(pid: str, speech_cps: float | None = None,
     normalize_script(script)
     _ensure_speaker_ids(bible, script)
     _complete_cast_positions(bible, script)
-    started = time.perf_counter()
     raw = dllm.generate_shots(
         bible, script,
-        progress=lambda done, total: report(
+        progress=lambda done, total, sizes=None: report(
             "shot_directing",
             f"AI 导演进行中：已完成 {done}/{total} 个分块"
-            f"（已用 {time.perf_counter() - started:.0f} 秒）",
+            + (f"（节拍 {'+'.join(str(n) for n in sizes)}）" if sizes else ""),
             done, total))
-    report("shot_packing",
-           f"AI 导演完成（{time.perf_counter() - started:.0f} 秒），开始排布镜头")
+    report("shot_packing", "AI 导演完成，开始排布镜头")
     units = _directed_units(bible, script, raw, cps)
     if not units:
         raise ValueError("script contains no plannable story beats")
@@ -2978,6 +3261,9 @@ def reset_shots(pid: str, shot_ids: list[str] | None = None) -> dict:
         s["first_frame_ref"] = None
         s["request_snapshot"] = None
         s["ref_pictures"] = []
+        # A manual reset starts a fresh correction cycle; the audit trail keeps
+        # qa_patch_history / video_candidates for debugging.
+        s["qa_prompt_patch"] = None
         if s.get("anchor_keyframe"):
             s["anchor_keyframe"] = {**s["anchor_keyframe"], "status": "stale", "confirmed": False}
         changed += 1
@@ -4690,7 +4976,10 @@ def generate_composed_keyframe(pid: str, bible: dict, shot: dict,
         qa_refs = ([{"path": prev_last_frame_path, "role": "previous_tail",
                     "target_id": "previous_shot"}] if prev_last_frame_path else []) + [
             ref for ref in refs if ref.get("path") != prev_last_frame_path]
-        qa = _visual_qa("anchor", anchor_contract, out_path, qa_refs)
+        qa = _visual_qa("anchor", anchor_contract, out_path, qa_refs,
+                        pid=pid, target_kind="anchor", target_id=shot.get("id"),
+                        attempt=int(shot.get("attempts") or 0) or None,
+                        prompt=prompt)
         if qa.get("status") != "passed":
             candidates = list(shot.get("anchor_keyframe_candidates") or [])
             candidates.append({"local": os.path.relpath(out_path, project_dir(pid)),
@@ -4758,7 +5047,8 @@ def _generate_local_tail_repair(pid: str, shot: dict, w: int, h: int,
         qa = _visual_qa("anchor", _anchor_qa_contract(
             shot, source="local_tail_repair"), out_path,
             [{"path": prev_last_frame_path, "role": "previous_tail",
-                       "target_id": "previous_shot"}])
+                       "target_id": "previous_shot"}],
+            pid=pid, target_kind="anchor_repair", target_id=shot.get("id"))
         if qa.get("status") != "passed":
             return None
         previous = dict(shot.get("anchor_keyframe") or {}) or None
@@ -4894,6 +5184,10 @@ def _audit_video_candidate(pid: str, bible: dict, shot: dict, clip_path: str,
         samples = [os.path.join(sample_dir, name) for name in sorted(os.listdir(sample_dir))
                    if name.endswith(".png")]
         if not samples:
+            _qa_log_append(pid, {"action": "extract_error", "scope": "video",
+                                 "target_kind": "shot", "target_id": shot.get("id"),
+                                 "status": "failed",
+                                 "critical_violations": ["no_video_frames_extracted"]})
             return {"status": "failed", "scope": "video",
                     "critical_violations": ["no_video_frames_extracted"], "checked_at": time.time()}
         refs = ([{"path": previous_tail, "role": "previous_tail", "target_id": "previous_shot"}]
@@ -4904,12 +5198,169 @@ def _audit_video_candidate(pid: str, bible: dict, shot: dict, clip_path: str,
                     "scene_state_after": shot.get("scene_state_after") or {},
                     "characters": shot.get("character_ids") or [], "props": shot.get("props") or [],
                     "location_id": shot.get("location_id"), "sample_count": len(samples)}
-        return _visual_qa("video", contract, samples[0], [*samples[1:], *refs])
+        return _visual_qa("video", contract, samples[0], [*samples[1:], *refs],
+                          pid=pid, target_kind="shot", target_id=shot.get("id"),
+                          attempt=int(shot.get("attempts") or 0) or None,
+                          prompt=shot.get("prompt"))
     except Exception as exc:
+        _qa_log_append(pid, {"action": "extract_error", "scope": "video",
+                             "target_kind": "shot", "target_id": shot.get("id"),
+                             "status": "failed",
+                             "critical_violations": [f"video_qa_error:{exc}"]})
         return {"status": "failed", "scope": "video",
                 "critical_violations": [f"video_qa_error:{exc}"], "checked_at": time.time()}
     finally:
         shutil.rmtree(sample_dir, ignore_errors=True)
+
+
+def _record_video_qa_retry(pid: str, shot: dict, qa: dict, attempt: int) -> None:
+    """Turn a failed video verdict into a bounded prompt correction for the
+    next attempt, or record why the correction was intentionally skipped.
+
+    Mirrors the asset-candidate loop (repair directives are advice for THIS
+    regeneration only, never a rewrite of the canonical Bible fields).  A
+    user-locked director prompt is never silently edited: the retry then only
+    changes seed / rebuilds the bridge anchor, and the skip is visible in the
+    QA log.
+    """
+    directives = [str(item) for item in (qa.get("repair_directives") or []) if str(item).strip()][:6]
+    summary = {key: (qa.get("metrics") or {}).get(key)
+               for key in ("identity", "wardrobe", "scene", "continuity")}
+    violations = [str(item) for item in (qa.get("critical_violations") or [])][:8]
+    if shot.get("prompt_locked"):
+        _qa_log_append(pid, {"action": "prompt_patch_skipped", "scope": "video",
+                             "target_kind": "shot", "target_id": shot.get("id"),
+                             "attempt": attempt, "status": qa.get("status"),
+                             "reason": "prompt_locked", "metrics": summary,
+                             "critical_violations": violations,
+                             "repair_directives": directives})
+        return
+    if not directives:
+        return
+    try:
+        limit = max(60, int(_consistency_number("qa_patch_max_chars", 300)))
+    except (TypeError, ValueError):
+        limit = 300
+    text = "Strict correction for this retry: " + "; ".join(directives)
+    if len(text) > limit:
+        text = text[:max(1, limit - 1)].rstrip(" ,;") + "."
+    patch = "[QA-CORRECTION] " + text
+    shot["qa_prompt_patch"] = patch
+    history = list(shot.get("qa_patch_history") or [])
+    history.append({"attempt": attempt, "patch": patch, "metrics": summary,
+                    "critical_violations": violations, "created_at": time.time()})
+    shot["qa_patch_history"] = history[-5:]
+    _qa_log_append(pid, {"action": "prompt_patch", "scope": "video",
+                         "target_kind": "shot", "target_id": shot.get("id"),
+                         "attempt": attempt, "status": qa.get("status"),
+                         "metrics": summary, "patch": patch[:400],
+                         "critical_violations": violations,
+                         "repair_directives": directives})
+
+
+def rescan_qa(pid: str, include_shots: bool = True) -> dict:
+    """Re-judge currently mounted image assets and approved shot clips.
+
+    Read-only w.r.t. files: nothing is deleted.  A failed asset verdict makes
+    the asset fail ``_asset_ready_for_contract`` so the existing audit/repair
+    loop will rebuild it on the next final generation; a failed video verdict
+    only updates ``shot.video_qa`` plus the QA log so the human can decide.
+    Each target gets exactly one judge call, and the run budget applies.
+    """
+    if not pe.vision_available("drama_visual_qa"):
+        raise ValueError("重新质检模型未配置：请在 AI API 中为 drama_visual_qa 选择支持图片输入的模型")
+    run_id = _QA_RUN_ID.get() or f"rescan_{secrets.token_hex(4)}"
+    with qa_run_context(run_id):
+        return _rescan_qa_body(pid, run_id, include_shots)
+
+
+def _rescan_qa_body(pid: str, run_id: str, include_shots: bool) -> dict:
+    bible = _load_bible(pid)
+    if not bible:
+        raise ValueError("Production Bible 尚不存在，无法重新质检")
+    _ensure_bible_contracts(bible)
+    shots = _load_shots(pid)
+    results_assets: list[dict] = []
+    results_shots: list[dict] = []
+    budget_hit = False
+    for group, kind in (("characters", "character"), ("locations", "location"),
+                        ("props", "prop")):
+        for entry in bible.get(group, []) or []:
+            asset = entry.get("asset") or {}
+            local = str(asset.get("local") or "")
+            path: str | None = None
+            if local:
+                try:
+                    path = safe_project_path(pid, local)
+                except ValueError:
+                    path = None
+            if not (asset.get("file") and path and os.path.isfile(path)):
+                continue
+            if run_id and _qa_judges_used(pid, run_id) >= _qa_budget_limit():
+                budget_hit = True
+                break
+            qa = _visual_qa(kind, _entity_contract(bible, kind, entry), path,
+                            pid=pid, target_kind=kind, target_id=entry.get("id"),
+                            attempt=0)
+            asset["qa"] = qa
+            asset["qa_rescan_at"] = qa.get("checked_at")
+            results_assets.append({"kind": kind, "id": entry.get("id"),
+                                   "name": entry.get("name"), "status": qa.get("status")})
+            if "qa_budget_exhausted" in (qa.get("critical_violations") or []):
+                budget_hit = True
+                break
+        if budget_hit:
+            break
+    if include_shots and not budget_hit:
+        for shot in shots:
+            if shot.get("status") != "done":
+                continue
+            clip_name = str(shot.get("clip_file") or "clip.mp4")
+            try:
+                clip_path = safe_project_path(
+                    pid, os.path.join("shots", str(shot.get("id")), clip_name))
+            except ValueError:
+                continue
+            if not os.path.isfile(clip_path):
+                continue
+            if run_id and _qa_judges_used(pid, run_id) >= _qa_budget_limit():
+                budget_hit = True
+                break
+            qa = _audit_video_candidate(pid, bible, shot, clip_path, None)
+            shot["video_qa"] = qa
+            shot["video_qa_rescan_at"] = qa.get("checked_at")
+            results_shots.append({"shot_id": shot.get("id"), "status": qa.get("status")})
+            if "qa_budget_exhausted" in (qa.get("critical_violations") or []):
+                budget_hit = True
+                break
+    _save_bible(pid, bible)
+    if results_shots:
+        _save_shots(pid, shots)
+    combined = (*results_assets, *results_shots)
+    _qa_log_append(pid, {"action": "rescan", "scope": "rescan",
+                         "target_kind": "project", "target_id": pid,
+                         "status": "blocked" if budget_hit else
+                                   ("passed" if all(item["status"] == "passed"
+                                                    for item in combined) else "failed"),
+                         "checked_assets": len(results_assets),
+                         "checked_shots": len(results_shots),
+                         "budget_exhausted": budget_hit})
+    return {"run_id": run_id, "assets": results_assets, "shots": results_shots,
+            "checked": len(combined),
+            "failed": sum(1 for item in combined if item["status"] != "passed"),
+            "budget_exhausted": budget_hit,
+            "ok": bool(combined) and not budget_hit and all(
+                item["status"] == "passed" for item in combined)}
+
+
+def qa_log_summary(pid: str, limit: int = 200) -> dict:
+    """Lightweight snapshot for API responses / polling messages."""
+    data = read_qa_log(pid, limit=limit)
+    data["budget"] = _qa_budget_limit()
+    run_id = _QA_RUN_ID.get()
+    if run_id:
+        data["current_run"] = {"run_id": run_id, "judges_used": _qa_judges_used(pid, run_id)}
+    return data
 
 
 class DramaRunner:
@@ -4954,7 +5405,20 @@ class DramaRunner:
                 print(f"[drama] unable to publish queued shot state: {exc}", flush=True)
             ev = threading.Event()
             self._stop[pid] = ev
-            t = threading.Thread(target=self._drive, args=(pid, shot_ids, ev, quality),
+            # One QA budget run per generation attempt. The ID is persisted in
+            # meta.json so "which run produced this qa_log window" is answerable
+            # from the website after a restart.
+            run_id = f"runner_{secrets.token_hex(6)}"
+            try:
+                meta = _load_meta(pid)
+                if meta is not None:
+                    meta["last_qa_run"] = {"run_id": run_id, "quality": quality,
+                                           "started_at": time.time()}
+                    _save_meta(pid, meta)
+            except Exception as exc:
+                print(f"[drama] unable to publish qa run id: {exc}", flush=True)
+            t = threading.Thread(target=self._drive,
+                                 args=(pid, shot_ids, ev, quality, run_id),
                                  daemon=True, name=f"drama-{pid}")
             self._active[pid] = t
             t.start()
@@ -5115,10 +5579,24 @@ class DramaRunner:
             shot["video_candidates"] = candidates[-10:]
             if qa.get("status") != "passed":
                 max_attempts = _consistency_attempts("shot_attempts", 2)
+                if attempt < max_attempts:
+                    _record_video_qa_retry(pid, shot, qa, attempt)
+                violations = [str(v) for v in (qa.get("critical_violations") or [])]
+                budget_hit = "qa_budget_exhausted" in violations
+                if attempt >= max_attempts:
+                    # Budget exhausted: do not carry a stale correction into a
+                    # future manual retry; qa_patch_history keeps it visible.
+                    shot["qa_prompt_patch"] = None
                 shot["status"] = "qa_retry" if attempt < max_attempts else "blocked"
-                shot["error"] = ("最终成片未通过视觉一致性质检，准备自动重试"
-                                 if attempt < max_attempts else
-                                 "最终成片未通过视觉一致性质检，已阻断下游连续性")
+                shot["error"] = (
+                    ("质检预算耗尽（max_qa_calls_per_run），已停止调用质检模型；请在系统配置调大预算后重试"
+                     if budget_hit else
+                     "最终成片未通过视觉一致性质检，准备自动重试")
+                    if attempt < max_attempts else
+                    ("最终成片未通过视觉一致性质检：质检预算耗尽（max_qa_calls_per_run），请调整配置后重试"
+                     if budget_hit else
+                     "最终成片未通过视觉一致性质检，已阻断下游连续性"
+                     + (f"（{violations[0][:120]}）" if violations else "")))
                 shot["output_video"] = None
                 return False
             os.replace(os.path.join(shotdir, clip_name), os.path.join(shotdir, approved_clip))
@@ -5127,19 +5605,22 @@ class DramaRunner:
             shot["output_video"] = item
             shot["last_frame"] = approved_last
             shot["clip_file"] = approved_clip
+            shot["qa_prompt_patch"] = None
             return True
         except Exception as e:
             shot["status"] = "blocked"
             shot["error"] = f"成片候选提取或一致性质检失败: {e}"
             return False
 
-    def _drive(self, pid, shot_ids, stop_ev: threading.Event, quality: str = "final"):
+    def _drive(self, pid, shot_ids, stop_ev: threading.Event, quality: str = "final",
+               run_id: str | None = None):
         meta = _load_meta(pid)
         bible = _load_bible(pid)
         shots = _load_shots(pid)
         quality = quality if quality in ("draft", "final") else "final"
         render_resolution, render_steps = _generation_profile(meta or {}, quality)
         ctx_token = None
+        qa_token = _QA_RUN_ID.set(run_id or f"runner_{secrets.token_hex(6)}")
         try:
             import studio_store
 
@@ -5414,6 +5895,12 @@ class DramaRunner:
                         "picture_idx": i + 2, **ref
                     } for i, ref in enumerate(i2v_refs))
                     shot["ref_pictures"] = ref_pictures
+                    if (quality == "final" and shot.get("qa_prompt_patch")
+                            and not shot.get("prompt_locked")):
+                        # Previous video QA verdict: the deterministic builder
+                        # produced this line from repair_directives only.
+                        prompt = f"{prompt} {shot['qa_prompt_patch']}"
+                        shot["prompt"] = prompt
                     graph = cc.build_t2v_graph(
                         prompt, w, h, duration, shot["seed"], steps,
                         first_frame=effective_first_frame,
@@ -5450,6 +5937,10 @@ class DramaRunner:
                         shot["prompt_zh"] = shot.get("auto_prompt_zh") or draft_zh
                     shot["generation_mode"] = "r2v"
                     shot["first_frame_ref"] = None
+                    if (quality == "final" and shot.get("qa_prompt_patch")
+                            and not shot.get("prompt_locked")):
+                        prompt = f"{prompt} {shot['qa_prompt_patch']}"
+                        shot["prompt"] = prompt
                     graph = cc.build_r2v_graph(
                         prompt, w, h, duration, shot["seed"], steps,
                         ref_images=[r["file"] for r in ref_pictures], ref_image_size="match",
@@ -5533,6 +6024,7 @@ class DramaRunner:
             import traceback
             traceback.print_exc()
         finally:
+            _QA_RUN_ID.reset(qa_token)
             if ctx_token is not None:
                 try:
                     import studio_store
