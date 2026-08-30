@@ -45,6 +45,12 @@ const assetRequestLoading = ref(false)
 const assetRequestData = ref<any>(null)
 const assetPromptDraft = ref('')
 const assetReferenceIds = ref<string[]>([])
+// —— 可选生图模型（角色 · 场景 · 道具）——
+// 选择通过任务创建时的 config_overrides.operations.image_client 通道下发：
+// 它会进入任务自己的配置快照（execute 以 runtime overrides 应用，且重试时复用），
+// 因此只影响这些生成任务，不会改动系统设置。'' = 跟随系统「出图」配置。
+const imageProviders = ref<any[]>([])
+const assetModelChoice = ref('')
 type EditorTab = 'conversation' | 'structured' | 'refs'
 const editorTab = ref<EditorTab>('conversation')
 const structuredForm = ref<Record<string, any>>({})
@@ -378,12 +384,14 @@ async function analyze() {
   await createTask('story.analyze', inputs)
 }
 
-async function createTask(operation: string, inputs: Record<string, any>): Promise<StudioTask | null> {
+async function createTask(operation: string, inputs: Record<string, any>,
+                          configOverrides: Record<string, any> = {}): Promise<StudioTask | null> {
   if (submitting.value) return null
   submitting.value = true
   errorMsg.value = ''
   try {
-    const task = await post<StudioTask>(`/api/v2/projects/${props.project.id}/tasks`, { operation, inputs })
+    const task = await post<StudioTask>(`/api/v2/projects/${props.project.id}/tasks`,
+      { operation, inputs, config_overrides: configOverrides })
     // Do not wait for the next global poll before showing the task.  This is
     // especially important for one-asset regeneration, whose modal closes
     // immediately after submission.
@@ -394,6 +402,89 @@ async function createTask(operation: string, inputs: Record<string, any>): Promi
   } catch (e: any) { showError(errorMessage(e) || `操作 ${operation} 失败，请重试`) }
   finally { submitting.value = false }
   return null
+}
+
+// ---------------------------------------------------------------------------
+// 可选生图模型：Provider × 模型下拉、任务级 config_overrides 构造
+// ---------------------------------------------------------------------------
+
+interface ImageModelOption { value: string; label: string }
+interface ImageModelGroup { id: number; name: string; active: boolean; options: ImageModelOption[] }
+
+function providerModelIds(provider: any): string[] {
+  const discovered = provider?.extra?.discovered_models
+  if (!Array.isArray(discovered)) return []
+  const out: string[] = []
+  for (const item of discovered) {
+    const id = typeof item === 'string' ? item : item?.id
+    if (id && !out.includes(id)) out.push(String(id))
+  }
+  return out
+}
+
+const imageModelGroups = computed<ImageModelGroup[]>(() => imageProviders.value.map((provider: any) => {
+  const options: ImageModelOption[] = [{
+    value: `${provider.id}::`,
+    label: provider.model ? `默认模型 · ${provider.model}` : '默认模型（Provider 设置值）',
+  }]
+  for (const model of providerModelIds(provider)) options.push({ value: `${provider.id}::${model}`, label: model })
+  return {
+    id: Number(provider.id),
+    name: provider.name || `Provider #${provider.id}`,
+    active: !!provider.is_active,
+    options,
+  }
+}))
+
+/** '' → 跟随默认；否则 `<providerId>::<model>`（model 可为空串 = Provider 默认）。 */
+const assetModelSelection = computed(() => {
+  const choice = assetModelChoice.value
+  const sep = choice.indexOf('::')
+  if (!choice || sep <= 0) return null
+  const group = imageModelGroups.value.find(item => String(item.id) === choice.slice(0, sep))
+  if (!group) return null
+  const model = choice.slice(sep + 2)
+  return { providerId: group.id, model, label: `${group.name} · ${model || '默认模型'}` }
+})
+
+function assetModelOverrides(): Record<string, any> {
+  const selection = assetModelSelection.value
+  if (!selection) return {}
+  // 显式选择同时钉住普通/成人路由：勾选「这次用这个模型」就必须按所选执行；
+  // model 留空表示使用该 Provider 自己的默认模型，避免把系统路由里配置的
+  // 每步模型 ID 泄漏到其他 Provider 上。
+  return {
+    operations: {
+      image_client: {
+        provider_id: selection.providerId, model: selection.model,
+        adult_provider_id: selection.providerId, adult_model: selection.model,
+      },
+    },
+  }
+}
+
+// 参考图上限跟着所选 Provider 走，与后端 _resolve_asset_references 的校验一致。
+const assetRefLimit = computed(() => {
+  const selection = assetModelSelection.value
+  const providerExtra = selection
+    ? imageProviders.value.find((item: any) => Number(item.id) === selection.providerId)?.extra || null
+    : null
+  const raw = providerExtra?.max_reference_images ?? assetRequestData.value?.max_reference_images ?? 8
+  const limit = Math.trunc(Number(raw))
+  return Number.isFinite(limit) && limit > 0 ? Math.min(16, limit) : 8
+})
+
+watch(assetRefLimit, (limit) => {
+  if (assetReferenceIds.value.length > limit) assetReferenceIds.value = assetReferenceIds.value.slice(0, limit)
+})
+
+async function loadImageProviders() {
+  try {
+    const data = await api<any>('/api/v2/providers')
+    // 没有 Base URL / Key 的 Provider 出不了图，列出来只会制造失败。
+    imageProviders.value = (data?.providers || []).filter((item: any) =>
+      item.kind === 'image' && item.base_url && (item.api_key || item.has_api_key))
+  } catch { imageProviders.value = [] }
 }
 
 /** Bumped when the shot modal closes so an in-flight wait stops polling. */
@@ -617,7 +708,7 @@ function openAssetPrompt(kind: string, item: any) {
     .then((data: any) => {
       assetRequestData.value = data
       assetPromptDraft.value = data?.prompt || ''
-      assetReferenceIds.value = (data?.selected_reference_ids || []).slice(0, data?.max_reference_images || 4)
+      assetReferenceIds.value = (data?.selected_reference_ids || []).slice(0, assetRefLimit.value)
     })
     .catch((e: any) => { showError(errorMessage(e) || '无法加载资产生成请求') })
     .finally(() => { assetRequestLoading.value = false })
@@ -668,6 +759,7 @@ async function regenerateAsset() {
         reference_ids: [...assetReferenceIds.value],
         force: true,
       },
+      config_overrides: assetModelOverrides(),
     })
     taskStore.merge(task)
     taskStore.drawerOpen = true
@@ -727,6 +819,7 @@ watch([promptOpen, requestOpen, assetPromptOpen], () => {
 })
 
 onMounted(() => document.addEventListener('keydown', onGlobalKeydown))
+onMounted(loadImageProviders)
 onBeforeUnmount(() => {
   document.removeEventListener('keydown', onGlobalKeydown)
   releaseFocusTrap()
@@ -913,14 +1006,23 @@ watch(() => props.project, () => {
         <div>
           <span class="eyebrow">PRODUCTION BIBLE</span>
           <h2>角色 · 场景 · 道具</h2>
-          <p>确认每个角色和场景的视觉设定。点击卡片可查看和修改生成提示词。</p>
+          <p>确认每个角色和场景的视觉设定。点击卡片可查看和修改生成提示词；「生图模型」可自选本次出图用的模型。</p>
         </div>
         <div class="section-actions">
           <span class="asset-progress">图片 {{ assetStats.ready }}/{{ assetStats.total }}</span>
-          <button class="secondary" :disabled="submitting || !!activeTask || !assetStats.missing" @click="createTask('asset.generate',{kind:'all',force:false})">
+          <label class="model-picker" title="为角色 · 场景 · 道具的定妆 / 定景图选择生图模型；未选择时沿用系统「人物 / 场景 / 道具出图」配置">
+            <small>生图模型</small>
+            <select v-model="assetModelChoice" aria-label="生图模型">
+              <option value="">跟随系统配置</option>
+              <optgroup v-for="group in imageModelGroups" :key="group.id" :label="group.name + (group.active ? '（当前启用）' : '')">
+                <option v-for="option in group.options" :key="option.value" :value="option.value">{{ option.label }}</option>
+              </optgroup>
+            </select>
+          </label>
+          <button class="secondary" :disabled="submitting || !!activeTask || !assetStats.missing" @click="createTask('asset.generate',{kind:'all',force:false},assetModelOverrides())">
             {{ submitting ? '⏳ 正在提交…' : assetStats.missing ? `🖼 生成剩余图片（${assetStats.missing}）` : '✓ 图片已齐' }}
           </button>
-          <button class="primary generate-all-btn" :disabled="submitting || !!activeTask" @click="createTask('asset.generate',{kind:'all',force:true})">
+          <button class="primary generate-all-btn" :disabled="submitting || !!activeTask" @click="createTask('asset.generate',{kind:'all',force:true},assetModelOverrides())">
             {{ submitting ? '⏳ 正在提交…' : '⚡ 重新生成全部' }}
           </button>
         </div>
@@ -1477,11 +1579,11 @@ watch(() => props.project, () => {
             <div v-if="assetRequestData.available_references?.length" class="asset-reference-section">
               <div class="asset-reference-head">
                 <div><b>🖼 参考图片</b><small>只选择正确、可信的形象。未勾选的图片不会发送给模型。</small></div>
-                <span class="ref-count">{{ assetReferenceIds.length }} / {{ assetRequestData.max_reference_images }}</span>
+                <span class="ref-count">{{ assetReferenceIds.length }} / {{ assetRefLimit }}</span>
               </div>
               <div class="asset-reference-grid">
                 <label v-for="reference in assetRequestData.available_references" :key="reference.id" class="asset-reference-option">
-                  <input v-model="assetReferenceIds" type="checkbox" :value="reference.id" :disabled="!assetReferenceIds.includes(reference.id) && assetReferenceIds.length >= assetRequestData.max_reference_images">
+                  <input v-model="assetReferenceIds" type="checkbox" :value="reference.id" :disabled="!assetReferenceIds.includes(reference.id) && assetReferenceIds.length >= assetRefLimit">
                   <img :src="reference.url">
                   <span>{{ reference.name || reference.role }}</span>
                 </label>
@@ -1489,12 +1591,23 @@ watch(() => props.project, () => {
               <p class="reference-protocol-note">选择参考图后，系统会将图片文件真实提交给模型。</p>
             </div>
 
+            <label class="prompt-editor-label">生图模型
+              <select v-model="assetModelChoice" class="model-select" aria-label="生图模型">
+                <option value="">跟随系统配置</option>
+                <optgroup v-for="group in imageModelGroups" :key="group.id" :label="group.name + (group.active ? '（当前启用）' : '')">
+                  <option v-for="option in group.options" :key="option.value" :value="option.value">{{ option.label }}</option>
+                </optgroup>
+              </select>
+              <small class="model-hint">只影响这次生成（随任务快照保存），并同步「世界」页的批量按钮；留空沿用系统「人物 / 场景 / 道具出图」配置。</small>
+            </label>
+
             <label class="prompt-editor-label">完整图片生成提示词
               <textarea v-model="assetPromptDraft" rows="18"/>
             </label>
 
             <button class="primary wide" :disabled="submitting || !assetPromptDraft.trim()" @click="regenerateAsset">
               {{ submitting ? '⏳ 正在提交…' : `🔄 使用 ${assetReferenceIds.length} 张参考图重新生成` }}
+              <small v-if="assetModelSelection" class="model-tag">🎨 {{ assetModelSelection.label }}</small>
             </button>
           </div>
         </div>
@@ -1810,6 +1923,14 @@ watch(() => props.project, () => {
 .reference-protocol-note { color: rgba(255,255,255,.35); font-size: .72rem; line-height: 1.5; margin: .35rem 0; }
 .prompt-editor-label { display: block; margin-bottom: .5rem; }
 .asset-editor-layout textarea { min-height: 300px; font-size: .92rem; line-height: 1.6; }
+
+/* 可选生图模型（世界面板 + 资产弹窗共享同一选择） */
+.model-picker { display: flex; flex-direction: column; gap: .25rem; justify-content: center; min-width: 200px; }
+.model-picker > small { color: rgba(255,255,255,.4); font-size: .68rem; margin-top: 0; }
+.model-picker select { width: 100%; padding: .5rem .6rem; font-size: .8rem; }
+.model-select { margin-top: .4rem; font-size: .85rem; }
+.model-hint { color: rgba(255,255,255,.38); font-size: .7rem; margin-top: .4rem; }
+.model-tag { display: block; font-weight: 400; font-size: .72rem; opacity: .8; margin-top: .15rem; }
 
 /* Common Buttons */
 .primary { background: #fff; color: #000; border: none; padding: .55rem 1.2rem; border-radius: 8px; cursor: pointer; font-weight: 600; font-size: .85rem; transition: opacity .2s; }

@@ -10,6 +10,8 @@ from fastapi.testclient import TestClient
 
 import drama
 import studio_store
+import ai_config
+import image_gen
 from backend import db
 from backend.app import app
 from backend import config_service, tasks
@@ -336,6 +338,106 @@ class StudioV3ApiTests(unittest.TestCase):
             json={"action": "改写后的动作"})
         self.assertEqual(edited.status_code, 200, edited.text)
         self.assertIn("改写后的动作", (workspace / "shots.json").read_text(encoding="utf-8"))
+
+    # ------------------------------------------------------------------
+    # 世界面板（角色 · 场景 · 道具）的可选生图模型：per-task image_client 路由
+    # ------------------------------------------------------------------
+
+    def seed_image_provider(self, name: str, model: str, *, active: bool = True,
+                            **extra) -> dict:
+        # Direct store calls resolve the owner via the contextvar the HTTP
+        # layer normally sets; without it a freshly inserted row would not be
+        # visible to get_provider.
+        token = studio_store.set_current_user({"id": self.user_id, "role": "admin"})
+        try:
+            return studio_store.upsert_provider({
+                "name": name, "kind": "image", "base_url": f"https://{name}.example",
+                "api_key": "sk-test", "model": model, "is_active": active,
+                "extra": extra,
+            })
+        finally:
+            studio_store.reset_current_user(token)
+
+    def test_asset_task_snapshot_carries_chosen_image_model(self):
+        provider = self.seed_image_provider("default-a", "seedream-4")
+        project = self.create_project()
+        response = self.client.post(
+            f"/api/v2/projects/{project['id']}/tasks", headers=self.headers,
+            json={
+                "operation": "asset.generate",
+                "inputs": {"kind": "character", "target_id": "char_1"},
+                "config_overrides": {"operations": {"image_client": {
+                    "provider_id": provider["id"], "model": "flux-krea",
+                    "adult_provider_id": provider["id"], "adult_model": "flux-krea",
+                }}},
+            })
+        self.assertEqual(response.status_code, 202, response.text)
+        route = response.json()["config_snapshot"]["operations"]["image_client"]
+        self.assertEqual(route["provider_id"], provider["id"])
+        self.assertEqual(route["model"], "flux-krea")
+        self.assertEqual(route["adult_model"], "flux-krea")
+
+    def test_runtime_route_override_changes_image_resolution(self):
+        active = self.seed_image_provider("route-active", "seedream-4")
+        chosen = self.seed_image_provider("route-alt", "alt-default", active=False,
+                                          max_reference_images=2)
+        base = image_gen.image_config("image_client")
+        self.assertEqual(base["provider_id"], active["id"])
+        self.assertEqual(base["model"], "seedream-4")
+        token = ai_config.set_runtime_overrides({"image_client": {
+            "provider_id": chosen["id"], "model": "flux-krea"}})
+        try:
+            cfg = image_gen.image_config("image_client")
+            self.assertEqual(cfg["provider_id"], chosen["id"])
+            self.assertEqual(cfg["model"], "flux-krea")
+            self.assertEqual(cfg["base_url"], "https://route-alt.example")
+        finally:
+            ai_config.reset_runtime_overrides(token)
+
+    def test_asset_image_route_respects_content_mode_fallback(self):
+        token = ai_config.set_runtime_overrides({"image_client": {
+            "provider_id": 7, "model": "normal-m",
+            "adult_provider_id": 8, "adult_model": "",
+            "content_mode": "adult",
+        }})
+        try:
+            route = tasks._asset_image_route()
+            self.assertEqual(route["mode"], "adult")
+            # adult_model 留空 → 回退 model；成人 Provider 用 adult_provider_id
+            self.assertEqual(route["provider_id"], 8)
+            self.assertEqual(route["model"], "normal-m")
+        finally:
+            ai_config.reset_runtime_overrides(token)
+
+    def test_deleted_provider_selection_fails_fast(self):
+        self.seed_image_provider("guard-active", "seedream-4")
+        # 没有显式选择：不校验、不抛错，走系统默认链路。
+        self.assertIsNone(tasks._validated_asset_image_provider())
+        token = ai_config.set_runtime_overrides(
+            {"image_client": {"provider_id": 987654}})
+        try:
+            with self.assertRaises(ValueError) as ctx:
+                tasks._validated_asset_image_provider()
+            self.assertIn("987654", str(ctx.exception))
+        finally:
+            ai_config.reset_runtime_overrides(token)
+
+    def test_reference_limit_follows_the_selected_provider(self):
+        self.seed_image_provider("limit-active", "seedream-4")
+        small = self.seed_image_provider("limit-small", "small-m", active=False,
+                                         max_reference_images=2)
+        token = ai_config.set_runtime_overrides(
+            {"image_client": {"provider_id": small["id"]}})
+        try:
+            with self.assertRaises(ValueError) as ctx:
+                tasks._resolve_asset_references(None, ["project:a", "project:b", "project:c"])
+            self.assertIn("最多允许 2 张", str(ctx.exception))
+            # 刚好在上限内则不因数量被拒绝（找不到素材是另一类错误）。
+            with self.assertRaises(Exception) as missing:
+                tasks._resolve_asset_references(None, ["bad-token"])
+            self.assertNotIn("最多允许", str(missing.exception))
+        finally:
+            ai_config.reset_runtime_overrides(token)
 
 
 if __name__ == "__main__":

@@ -415,7 +415,11 @@ def story_asset_request(project_id: str, kind: str, target_id: str, user: User):
                 "is_current": False, "url": f"/api/v2/assets/{image.id}/file",
             })
     candidates.sort(key=lambda item: (not item["is_current"], item["kind_label"], item["name"]))
-    provider_extra = (image_provider.image_config().get("extra") or {})
+    # ``image_client`` route resolution may point at a non-active provider
+    # (per-step routing in settings); the limit must come from the provider
+    # that will actually receive the request, and matches the task-side check
+    # in ``backend.tasks._resolve_asset_references``.
+    provider_extra = (image_provider.image_config("image_client").get("extra") or {})
     try:
         max_reference_images = max(1, min(16, int(provider_extra.get("max_reference_images", 8))))
     except (TypeError, ValueError):

@@ -18,6 +18,7 @@ from sqlalchemy import select
 import comfyui_client as cc
 import drama as dr
 import ai_config
+import image_gen as ig
 import prompt_enhancer as pe
 import studio_store as legacy_store
 
@@ -960,9 +961,16 @@ def _resolve_asset_references(project: StudioProject, reference_ids: list[str]) 
 def _asset_generate(task: StudioTask, project: StudioProject, inputs: dict) -> dict:
     if not project.legacy_id:
         raise ValueError("请先完成故事解析")
+    chosen_provider = _validated_asset_image_provider()
+    route = _asset_image_route()
+    model_note = ""
+    if route.get("provider_id") not in (None, "") or route.get("model"):
+        label = route.get("model") or (chosen_provider or {}).get("name") or "所选 Provider 默认模型"
+        model_note = f"，生图模型：{label}"
     kind = inputs.get("kind", "all")
     if kind == "all":
-        _update(task.id, status="running", stage="asset_generation", message="正在逐项生成人物、场景和道具资产")
+        _update(task.id, status="running", stage="asset_generation",
+                message=f"正在逐项生成人物、场景和道具资产{model_note}")
         batch_kinds = inputs.get("kinds") or None
         if batch_kinds:
             batch_kinds = [_ASSET_KIND_ALIASES.get(k, k) for k in batch_kinds]
@@ -987,7 +995,8 @@ def _asset_generate(task: StudioTask, project: StudioProject, inputs: dict) -> d
     legacy_kind = _ASSET_KIND_ALIASES.get(kind, kind)
     references = _resolve_asset_references(project, inputs.get("reference_ids") or [])
     ref_note = f"，使用 {len(references)} 张参考图" if references else ""
-    _update(task.id, status="running", stage="asset_generation", message=f"正在生成 {kind} 资产{ref_note}")
+    _update(task.id, status="running", stage="asset_generation",
+            message=f"正在生成 {kind} 资产{ref_note}{model_note}")
     return dr.generate_asset_image(
         project.legacy_id, legacy_kind, inputs["target_id"], inputs.get("extra", ""),
         prompt_override=inputs.get("prompt_override", ""), reference_images=references,

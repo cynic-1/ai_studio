@@ -15,6 +15,7 @@ import {
  *   · 代理预览不得冒充成片（「合成成片」按钮不得永久消失）
  *   · 等待任务时只轮询单个任务，关窗即停
  *   · 参考图上限、素材版本号一律取服务端，不写死
+ *   · 「角色 · 场景 · 道具」可选生图模型：选择走任务级 config_overrides 下发
  *
  * 一切写入都发生在 `.e2e-tmp/` 这个一次性工作区内，并且每个用例自己还原。
  */
@@ -178,6 +179,105 @@ test.describe('世界阶段：视觉/声音角色、分页与服务端版本号'
     await page.waitForTimeout(8_000)                     // 跨过至少一个 6s 轮询周期
     await expect(page.locator('.stage-nav button.active')).toContainText('世界')
     await expect(page.locator('.world-card').first()).toBeVisible()
+  })
+})
+
+test.describe('可选生图模型：角色 · 场景 · 道具', () => {
+  /** Injected via a route mock: the throwaway instance has no real image providers. */
+  const fakeProviders = [
+    { id: 2, name: '甲画师', kind: 'image', base_url: 'https://a.example', api_key: '', has_api_key: true,
+      model: 'a-default', is_active: true,
+      extra: { discovered_models: [{ id: 'a-default' }, { id: 'flux-krea' }], max_reference_images: 8 } },
+    { id: 3, name: '乙画师', kind: 'image', base_url: 'https://b.example', api_key: '', has_api_key: true,
+      model: 'b-default', is_active: false,
+      extra: { discovered_models: [{ id: 'sd35-large' }], max_reference_images: 2 } },
+    { id: 4, name: '没配 key 的', kind: 'image', base_url: 'https://c.example', api_key: '', has_api_key: false,
+      model: '', is_active: false, extra: {} },
+  ]
+  const fakeTask = {
+    id: 'task_e2e_modelpick', project_id: STORY, operation: 'asset.generate', status: 'succeeded',
+    stage: 'done', message: '', progress: { determinate: false, current: null, total: null },
+    inputs: {}, config_snapshot: {}, result: {}, error: {}, external_id: null, attempt: 1,
+    created_at: 1, updated_at: 1, started_at: null, finished_at: null,
+    can_cancel: false, can_retry: false, safe_to_leave: true,
+  }
+  let taskPayloads: any[] = []
+
+  test.beforeEach(async ({ page }) => {
+    taskPayloads = []
+    await page.route((url: URL) => url.pathname === '/api/v2/providers', async route => {
+      await route.fulfill({ status: 200, contentType: 'application/json',
+        body: JSON.stringify({ providers: fakeProviders }) })
+    })
+    await page.route((url: URL) => url.pathname === `/api/v2/projects/${STORY}/tasks`, async route => {
+      if (route.request().method() !== 'POST') return route.fallback()
+      taskPayloads.push(JSON.parse(route.request().postData() || '{}'))
+      await route.fulfill({ status: 202, contentType: 'application/json',
+        body: JSON.stringify(fakeTask) })
+    })
+  })
+
+  test('世界面板的选择随批量任务下发', async ({ page }) => {
+    const errors = watchConsole(page)
+    await openStoryPage(page, '世界')
+    const picker = page.locator('.section-actions .model-picker select')
+    await expect(picker).toBeVisible()
+    await expect(picker).toHaveValue('')                          // 默认跟随系统配置
+    // 只有真的能出图的 Provider 会进选项；缺 key 的那个不出现。
+    await expect(picker.locator('optgroup')).toHaveCount(2)
+
+    await picker.selectOption('2::flux-krea')
+    await page.locator('.section-actions button').filter({ hasText: /生成剩余图片/ }).click()
+    await expect.poll(() => taskPayloads.length).toBe(1)
+    const payload = taskPayloads[0]
+    expect(payload.operation).toBe('asset.generate')
+    expect(payload.inputs).toMatchObject({ kind: 'all', force: false })
+    // 显式选择同时钉住普通/成人路由——重试也必须用同一个模型。
+    expect(payload.config_overrides).toEqual({ operations: { image_client: {
+      provider_id: 2, model: 'flux-krea', adult_provider_id: 2, adult_model: 'flux-krea',
+    } } })
+    expect(errors).toEqual([])
+  })
+
+  test('不选模型时不覆盖任何配置', async ({ page }) => {
+    await openStoryPage(page, '世界')
+    await page.locator('.section-actions button').filter({ hasText: /重新生成全部/ }).click()
+    await expect.poll(() => taskPayloads.length).toBe(1)
+    expect(taskPayloads[0].config_overrides).toEqual({})
+  })
+
+  test('资产弹窗里换 Provider 默认模型：参考图上限跟着走，提交带 config_overrides', async ({ page }) => {
+    await openStoryPage(page, '世界')
+    await page.locator('.world-card').first()
+      .getByRole('button', { name: /查看完整生成提示词/ }).click()
+    const dialog = page.locator('.asset-prompt-editor')
+    await expect(dialog).toBeVisible()
+    const picker = dialog.locator('select.model-select')
+    await expect(picker).toBeVisible()
+    await picker.selectOption('3::')                               // 乙画师 · 默认模型，上限 2
+    await expect(dialog.locator('.ref-count')).toHaveText(/\d+ \/ 2$/)
+
+    await dialog.locator('textarea').fill('测试提示词：定妆图')
+    await dialog.getByRole('button', { name: /使用 .* 张参考图重新生成/ }).click()
+    await expect.poll(() => taskPayloads.length).toBe(1)
+    expect(taskPayloads[0].operation).toBe('asset.generate')
+    expect(taskPayloads[0].inputs).toMatchObject({ kind: 'character', force: true,
+      prompt_override: '测试提示词：定妆图' })
+    expect(taskPayloads[0].config_overrides).toEqual({ operations: { image_client: {
+      provider_id: 3, model: '', adult_provider_id: 3, adult_model: '',
+    } } })
+  })
+
+  test('弹窗与世界面板共享同一选择', async ({ page }) => {
+    await openStoryPage(page, '世界')
+    await page.locator('.section-actions .model-picker select').selectOption('2::flux-krea')
+    await page.locator('.world-card').first()
+      .getByRole('button', { name: /查看完整生成提示词/ }).click()
+    const dialog = page.locator('.asset-prompt-editor')
+    await expect(dialog.locator('select.model-select')).toHaveValue('2::flux-krea')
+    await dialog.locator('select.model-select').selectOption('3::sd35-large')
+    await page.keyboard.press('Escape')
+    await expect(page.locator('.section-actions .model-picker select')).toHaveValue('3::sd35-large')
   })
 })
 
