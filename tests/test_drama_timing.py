@@ -1,4 +1,5 @@
 import copy
+import json
 import os
 import sys
 import tempfile
@@ -467,6 +468,89 @@ class DramaTimingTests(unittest.TestCase):
             ["shot_voice"],
         )
         self.assertEqual(blockers, [])
+
+
+class VisualQaContractTextTests(unittest.TestCase):
+    """Regression for the medicine-box prop that could never pass.
+
+    The Bible contract described the prop as a box printed with the text
+    '小儿退热口服液'.  The old prop rule said "zero text or logo", so every
+    faithful candidate was rejected for the required lettering, while the
+    "remove the text" repair made the next candidate contradict the contract.
+    The rules are now contract-aware; unrequested text and watermarks stay
+    forbidden.  ``_visual_qa`` is deterministic up to the judge call, so these
+    tests pin the instructions that reach the judge and the scoring of its
+    verdict, never the model itself.
+    """
+
+    def _captured_prompts(self, scope="prop", contract=None):
+        captured = {}
+
+        def fake_call(system, user, images, operation_key):
+            captured.update(system=system, user=user, images=images)
+            return {"decision": "pass", "metrics": {"identity": 1.0, "wardrobe": 1.0,
+                                                    "scene": 1.0, "continuity": 1.0}}
+
+        with mock.patch.object(drama.pe, "vision_available", return_value=True), \
+             mock.patch.object(drama.pe, "call_vision_json", side_effect=fake_call):
+            result = drama._visual_qa(scope, contract or {"kind": scope},
+                                      "/tmp/h3-test-candidate.png")
+        return captured, result
+
+    def test_contract_text_is_never_a_violation_and_watermarks_stay_banned(self):
+        captured, result = self._captured_prompts("prop", {"kind": "prop", "fields": {
+            "description": "A small white cardboard box with a red cross, "
+                           "text '小儿退热口服液', sealed in plastic"}})
+        system = captured["system"]
+        self.assertIn("judged ONLY against the contract", system)
+        self.assertIn("required features", system)
+        self.assertIn("demanding their removal is forbidden", system)
+        self.assertIn("Never oscillate", system)
+        # The ban still covers anything the contract did not ask for.
+        self.assertIn("NOT present in the contract remains forbidden", system)
+        self.assertIn("watermark", system)
+        self.assertEqual(result["status"], "passed")
+
+    def test_scope_rules_are_contract_aware(self):
+        for scope, needle in (
+            ("prop", "required by the contract are mandatory"),
+            ("character", "except those the contract specifies"),
+            ("location", "only where the contract specifies them"),
+        ):
+            with self.subTest(scope=scope):
+                captured, _ = self._captured_prompts(scope)
+                # `rules` is already the single rule string selected for scope.
+                rule = json.loads(captured["user"])["rules"]
+                self.assertIn(needle, rule)
+                self.assertNotIn("zero text or logo", rule)
+
+    def test_the_contract_reaches_the_judge_verbatim(self):
+        contract = {"kind": "prop", "fields": {"description": "text '小儿退热口服液'"}}
+        captured, _ = self._captured_prompts("prop", contract)
+        self.assertEqual(json.loads(captured["user"])["contract"], contract)
+
+    def test_a_rejected_verdict_still_fails_closed(self):
+        # Whatever the prompt says, the judge's no stays a no: candidates are
+        # never mounted on its word alone.
+        def fake_call(system, user, images, operation_key):
+            return {"decision": "fail", "critical_violations": ["'AI generated' watermark"],
+                    "metrics": {"identity": 1.0, "wardrobe": 1.0,
+                                "scene": 1.0, "continuity": 1.0},
+                    "repair_directives": ["Remove the watermark."]}
+        with mock.patch.object(drama.pe, "vision_available", return_value=True), \
+             mock.patch.object(drama.pe, "call_vision_json", side_effect=fake_call):
+            result = drama._visual_qa("prop", {"kind": "prop"}, "/tmp/h3-test-candidate.png")
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("'AI generated' watermark", result["critical_violations"])
+        self.assertEqual(result["repair_directives"], ["Remove the watermark."])
+
+    def test_pass_with_a_cited_text_violation_still_fails(self):
+        # Guards the "passed and not critical" short-circuit: an inconsistent
+        # pass verdict with a listed violation must not mount the candidate.
+        raw = {"decision": "pass", "metrics": {"identity": 1.0},
+               "critical_violations": ["readable text"]}
+        scored = drama._qa_result(raw, scope="prop")
+        self.assertEqual(scored["status"], "failed")
 
 
 if __name__ == "__main__":

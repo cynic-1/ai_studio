@@ -261,6 +261,13 @@ def _visual_qa(scope: str, contract: dict, candidate_path: str,
         "difference in background, pose, framing or lighting. Reject only an actual contradiction "
         "of the applicable typed contract, missing/extra required people, a wrong identity or "
         "wardrobe, forbidden readable text/logo, or an impossible temporal state jump. "
+        "Readable text is judged ONLY against the contract: text, labels or signage that the "
+        "contract description itself specifies (e.g. a product name printed on a package) are "
+        "required features - their faithful presence is never a violation, and demanding their "
+        "removal is forbidden; if such text is missing or garbled beyond recognition, that is the "
+        "contract contradiction. Any readable text, logo, watermark, timestamp or 'AI generated' "
+        "badge NOT present in the contract remains forbidden, for every scope. Never oscillate: "
+        "check the contract before citing a text rule, and cite it one way per candidate. "
         "story_characters are allowed participants, not a requirement that each be fully visible; "
         "only required_visible_characters require a clear on-screen match. Silhouettes, reflections, "
         "off-screen voices and obscured figures are valid when not explicitly required to be visible. "
@@ -274,9 +281,9 @@ def _visual_qa(scope: str, contract: dict, candidate_path: str,
             for index, ref in enumerate(refs)
         ],
         "rules": {
-            "character": "exactly one intended character; no text, labels or logos",
-            "location": "empty environment: zero people, zero readable text, zero logos",
-            "prop": "one intended object; zero people, zero text or logo",
+            "character": "exactly one intended character; no added text, labels or logos except those the contract specifies",
+            "location": "empty environment: zero people; readable text or logos only where the contract specifies them",
+            "prop": "one intended object; zero people; printed text/logos required by the contract are mandatory, all other text, watermarks or badges are violations",
             "anchor": "match canonical cast/world. Require a natural bridge only when the manifest contains previous_tail and continuity_mode is not a fresh identity/scene boundary",
             "video": "all sampled frames preserve identity, wardrobe, scene and continuous physical state",
         }.get(scope, "match the canonical contract"),
