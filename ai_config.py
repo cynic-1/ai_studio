@@ -110,6 +110,19 @@ OPERATIONS = [
                 "default": 3,
                 "help": "JSON 解析失败 / 空返回时的重试次数。",
             },
+            "max_beats_per_call": {
+                "type": "number",
+                "default": 24,
+                "help": "单次 AI 分镜请求的节拍上限。"
+                        "节拍总数不超过它时仍是一次请求，行为与以前完全一致；超过时按场景边界切块"
+                        "并发请求，总耗时约等于最慢的一块，长剧本可显著加速（代价是 system prompt "
+                        "重复计入输入 token）。设为 0 表示永不切块。",
+            },
+            "concurrency": {
+                "type": "number",
+                "default": 4,
+                "help": "AI 分镜并发请求数。仅在切块生效时决定同时发起多少个 LLM 请求。",
+            },
         },
     },
     {

@@ -481,3 +481,68 @@ test.describe('上限与地址都听服务端的', () => {
       .toBe(12)
   })
 })
+
+test.describe('分镜规划进度：长 AI 调用不能看起来像卡死', () => {
+  /** Inject a running `shots.plan` task into the real task list response. */
+  async function showPlanningTask(page: Page, progress: { current: number | null, total: number | null },
+                                  message: string, stage = 'shot_directing') {
+    await patchJson(page, (url: URL) => url.pathname === '/api/v2/tasks', (body) => {
+      const tasks = Array.isArray(body?.tasks) ? body.tasks : []
+      return {
+        ...body,
+        tasks: [{
+          id: 'task_e2e_plan', project_id: STORY, operation: 'shots.plan',
+          status: 'running', stage, message,
+          progress: { determinate: progress.current !== null && progress.total !== null, ...progress },
+          created_at: 5_000, updated_at: 6_000, result: {}, error: {},
+          can_cancel: true, can_retry: false, safe_to_leave: true,
+        }, ...tasks],
+      }
+    })
+  }
+
+  test('分块计数在真实浏览器里画出进度条，并随任务更新推进', async ({ page }) => {
+    await showPlanningTask(page, { current: 2, total: 4 },
+      'AI 导演进行中：已完成 2/4 个分块（已用 41 秒）')
+    await openStoryPage(page, '分镜')
+
+    const strip = page.locator('.plan-progress')
+    await expect(strip).toBeVisible()
+    await expect(strip).toContainText('2/4')
+    await expect(strip.locator('[role=progressbar]')).toHaveAttribute('aria-valuenow', '50')
+    // 半条：填充宽度必须是轨道的一半左右，而不是 0 或满格。
+    const fillBox = await strip.locator('.plan-progress-fill').boundingBox()
+    const trackBox = await strip.locator('.plan-progress-bar').boundingBox()
+    expect(fillBox && trackBox ? fillBox.width / trackBox.width : -1).toBeGreaterThan(0.35)
+    expect(fillBox && trackBox ? fillBox.width / trackBox.width : -1).toBeLessThan(0.65)
+    // 规划进行中不允许再排一次，否则会重复花掉同一笔 AI 开销。
+    await expect(page.locator('button').filter({ hasText: '规划分镜' })).toBeDisabled()
+  })
+
+  test('没有计数的阶段显示说明文字，而不是假装 0% 或什么都不显示', async ({ page }) => {
+    await showPlanningTask(page, { current: null, total: null },
+      '已加载剧本：12 个剧情节拍，开始 AI 分镜导演', 'shot_script')
+    await openStoryPage(page, '分镜')
+
+    const strip = page.locator('.plan-progress')
+    await expect(strip).toBeVisible()
+    await expect(strip).toContainText('只调用一次模型')
+    await expect(strip.locator('[role=progressbar]')).toHaveCount(0)
+  })
+
+  test('任务结束后进度条自己消失，不需要刷新页面', async ({ page }) => {
+    await showPlanningTask(page, { current: 4, total: 4 }, 'AI 导演进行中：已完成 4/4 个分块')
+    await openStoryPage(page, '分镜')
+    await expect(page.locator('.plan-progress')).toBeVisible()
+
+    // SSE/轮询把任务推向终态后，界面必须立刻收回这条状态。
+    await patchJson(page, (url: URL) => url.pathname === '/api/v2/tasks', (body) => {
+      const tasks = (Array.isArray(body?.tasks) ? body.tasks : []).map((task: any) =>
+        task.id === 'task_e2e_plan' ? { ...task, status: 'succeeded', stage: 'complete' } : task)
+      return { ...body, tasks }
+    })
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.locator('.stage-nav button').filter({ hasText: '分镜' }).click()
+    await expect(page.locator('.plan-progress')).toHaveCount(0)
+  })
+})

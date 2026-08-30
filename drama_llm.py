@@ -10,6 +10,7 @@ No free-form LLM is used per shot — shot prompts are built deterministically
 in drama.py from these structures (that is what keeps the series consistent).
 """
 
+import concurrent.futures
 import json
 import re
 
@@ -462,25 +463,252 @@ OUTPUT HARD RULES:
 
 
 
-def generate_shots(bible: dict, script: dict) -> dict:
-    op = ai_config.get("drama_shots")
-    if not op.get("use_llm", True):
-        raise RuntimeError("漫剧分镜生成已在 AI 操作配置中关闭（drama_shots.use_llm=false）")
-    user = ("PROJECT_BIBLE:\n" + json.dumps(bible, ensure_ascii=False, indent=1) +
-            "\n\nEPISODE_SCRIPT:\n" + json.dumps(script, ensure_ascii=False, indent=1))
-    system = _SHOTS_SYSTEM
+def _skill_prompts(system: str, user: str, bible: dict, script: dict,
+                   extra_values: dict | None = None) -> tuple[str, str]:
+    """Apply the editable drama_shots skill on top of the built-in contract.
+
+    ``extra_values`` lets chunked planning expose additional placeholders (for
+    example ``chunk_script_json``) without changing what an existing template
+    sees when it renders ``${script_json}``.
+    """
     try:
         import studio_store
 
-        system = studio_store.skill_system_prompt("drama_shots", system)
-        user = studio_store.skill_user_message(
-            "drama_shots",
-            user,
-            {
-                "bible_json": json.dumps(bible, ensure_ascii=False, indent=1),
-                "script_json": json.dumps(script, ensure_ascii=False, indent=1),
-            },
-        )
+        values = {
+            "bible_json": json.dumps(bible, ensure_ascii=False, indent=1),
+            "script_json": json.dumps(script, ensure_ascii=False, indent=1),
+        }
+        values.update(extra_values or {})
+        system = studio_store.skill_system_prompt("drama_shots", system, values)
+        user = studio_store.skill_user_message("drama_shots", user, values)
     except Exception:
         pass
-    return call_json(system, user, int(op.get("retries", 3)), operation_key="drama_shots")
+    return system, user
+
+
+# Appended to every chunked request. Without it a model reading only part of an
+# episode restarts shot_group at 1 per chunk and loses the cross-shot chaining
+# rules that depend on beats it cannot see.
+_CHUNK_SYSTEM_NOTE = """
+CHUNKED PLANNING MODE (applies to this request only):
+The EPISODE_SCRIPT below is ONE contiguous chunk of a longer episode; other chunks are directed
+by sibling requests. Return directed_beats for EXACTLY the beat ids present in this chunk — same
+order, no additions, no omissions. shot_group numbering must be continuous with the PREVIOUS
+CHUNK CONTEXT if one is supplied (start after its last group number); when no previous context is
+supplied, start at 1. Keep lighting, grade wording, cast_positions and choreography end-states
+identical to what the bible and previous-chunk context establish, so the chunks splice into one
+seamless film.
+"""
+
+
+def _beat_count(scenes: list[dict]) -> int:
+    return sum(len(scene.get("beats") or []) for scene in scenes)
+
+
+def _plan_chunks(script: dict, max_beats: int) -> list[list[dict]]:
+    """Group scenes into ordered chunks of at most ``max_beats`` beats.
+
+    Scenes are never split across chunks: a half-directed scene would produce
+    contradictory staging. A single scene larger than the budget stays its own
+    chunk rather than being torn apart.
+    """
+    scenes = [s for s in (script.get("scenes") or []) if isinstance(s, dict)]
+    if max_beats <= 0 or not scenes:
+        return []
+    chunks: list[list[dict]] = []
+    current: list[dict] = []
+    current_beats = 0
+    for scene in scenes:
+        size = _beat_count([scene])
+        if current and current_beats + size > max_beats:
+            chunks.append(current)
+            current, current_beats = [], 0
+        current.append(scene)
+        current_beats += size
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _chunk_script(script: dict, scenes: list[dict]) -> dict:
+    return {**script, "scenes": scenes}
+
+
+def _directed_chunk(chunk_system: str, user: str, retries: int,
+                    snapshot: dict | None, user_ctx) -> list[dict]:
+    """Direct one chunk of the episode. Runs on a worker thread, so the durable
+    task's config/user contexts have to be re-published here."""
+    ai_token = ai_config.set_runtime_overrides(snapshot)
+    ctx_token = None
+    try:
+        # ContextVars do not cross into pool threads. The submitting thread's
+        # user context is captured in `user_ctx` and re-published here so skill
+        # lookup and provider routing stay identical to the serial path.
+        try:
+            import studio_store
+
+            ctx_token = studio_store.set_current_user(user_ctx)
+        except Exception:
+            ctx_token = None
+        raw = call_json(chunk_system, user, retries, operation_key="drama_shots")
+        beats = raw.get("directed_beats") if isinstance(raw, dict) else None
+        if not isinstance(beats, list):
+            raise ValueError("分镜切块请求没有返回 directed_beats 数组")
+        return [item for item in beats if isinstance(item, dict)]
+    finally:
+        ai_config.reset_runtime_overrides(ai_token)
+        if ctx_token is not None:
+            try:
+                import studio_store
+
+                studio_store.reset_current_user(ctx_token)
+            except Exception:
+                pass
+
+
+def generate_shots(bible: dict, script: dict, progress=None) -> dict:
+    """Direct every story beat.
+
+    ``progress(done, total)`` is called as chunked requests settle, so a durable
+    task can show real activity during the one slow step of planning.
+    """
+    op = ai_config.get("drama_shots")
+    if not op.get("use_llm", True):
+        raise RuntimeError("漫剧分镜生成已在 AI 操作配置中关闭（drama_shots.use_llm=false）")
+    retries = int(op.get("retries", 3))
+
+    def report(done: int, total: int) -> None:
+        if progress is not None:
+            try:
+                progress(done, total)
+            except Exception:
+                pass
+
+    try:
+        max_beats = int(op.get("max_beats_per_call", 0) or 0)
+    except (TypeError, ValueError):
+        max_beats = 0
+    try:
+        concurrency = int(op.get("concurrency", 4) or 4)
+    except (TypeError, ValueError):
+        concurrency = 4
+    concurrency = max(1, min(8, concurrency))
+
+    all_scenes = [s for s in (script.get("scenes") or []) if isinstance(s, dict)]
+    total_beats = _beat_count(all_scenes)
+    chunks = _plan_chunks(script, max_beats) if max_beats > 0 else []
+    # One chunk (or chunking disabled) is exactly the historical single request:
+    # no continuity note, no extra input tokens, identical behaviour.
+    if len(chunks) <= 1:
+        user = ("PROJECT_BIBLE:\n" + json.dumps(bible, ensure_ascii=False, indent=1) +
+                "\n\nEPISODE_SCRIPT:\n" + json.dumps(script, ensure_ascii=False, indent=1))
+        full_system, full_user = _skill_prompts(_SHOTS_SYSTEM, user, bible, script)
+        report(0, 1)
+        result = call_json(full_system, full_user, retries, operation_key="drama_shots")
+        report(1, 1)
+        return result
+
+    snapshot = ai_config.runtime_overrides()
+    try:
+        import studio_store
+
+        user_ctx = studio_store.current_user()
+    except Exception:
+        user_ctx = None
+
+    def tail_beats(chunk_scenes: list[dict]) -> list[dict]:
+        """The last few beats of this chunk, as raw script facts. Chunks run
+        concurrently, so the preceding chunk's directed output is not available
+        yet; the deterministic packer only needs screen direction and physical
+        end state, both of which these beats carry."""
+        compact = []
+        for scene in chunk_scenes:
+            for beat in (scene.get("beats") or []):
+                if isinstance(beat, dict):
+                    dialogue = beat.get("dialogue")
+                    compact.append({
+                        "beat_id": beat.get("id"), "scene_id": scene.get("id"),
+                        "action": beat.get("action", ""),
+                        "character_ids": beat.get("character_ids") or [],
+                        "speaker_id": dialogue.get("speaker_id")
+                        if isinstance(dialogue, dict) else None})
+        return compact[-2:]
+
+    # The skill `user_template` may reference ${script_json}. With chunking on we
+    # expose BOTH placeholders: ${script_json} stays the whole episode (so a
+    # hand-written template keeps working) while ${chunk_script_json} carries the
+    # scenes this request must direct. Templates that ignore the new placeholder
+    # are handled by the reconciliation below, which fails loudly instead of
+    # silently planning a subset of the episode.
+    full_script_json = json.dumps(script, ensure_ascii=False, indent=1)
+
+    def build_chunk_request(chunk_scenes: list[dict], previous_tail: list[dict]):
+        chunk_script = _chunk_script(script, chunk_scenes)
+        chunk_script_json = json.dumps(chunk_script, ensure_ascii=False, indent=1)
+        user = ("PROJECT_BIBLE:\n" + json.dumps(bible, ensure_ascii=False, indent=1) +
+                "\n\nEPISODE_SCRIPT:\n" + chunk_script_json)
+        if previous_tail:
+            user += ("\n\nPREVIOUS CHUNK CONTEXT (the last beats of the preceding "
+                     "chunk — start this chunk from their physical end state and number "
+                     "shot_group after theirs):\n" +
+                     json.dumps(previous_tail, ensure_ascii=False, indent=1))
+        chunk_system, user = _skill_prompts(_SHOTS_SYSTEM + _CHUNK_SYSTEM_NOTE, user,
+                                            bible, chunk_script,
+                                            extra_values={"script_json": full_script_json,
+                                                          "chunk_script_json": chunk_script_json})
+        return chunk_system, user
+
+    results: dict[int, list[dict]] = {}
+    errors: list[str] = []
+    report(0, len(chunks))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(concurrency, len(chunks)),
+                                               thread_name_prefix="shots-plan") as pool:
+        futures = {}
+        by_future = {}
+        for index, chunk_scenes in enumerate(chunks):
+            tail = tail_beats(chunks[index - 1]) if index else []
+            chunk_system, user = build_chunk_request(chunk_scenes, tail)
+            future = pool.submit(_directed_chunk, chunk_system, user, retries,
+                                 snapshot, user_ctx)
+            futures[index] = future
+            by_future[future] = index
+        done = 0
+        # as_completed: report in finish order so the UI counts up even when an
+        # earlier chunk turns out to be the slow one.
+        for future in concurrent.futures.as_completed(by_future):
+            index = by_future[future]
+            done += 1
+            report(done, len(chunks))
+            try:
+                results[index] = future.result()
+            except ProviderContentPolicyError:
+                raise
+            except Exception as exc:
+                errors.append(f"第 {index + 1}/{len(chunks)} 块：{exc}")
+    if errors:
+        raise ValueError("分镜导演请求失败（" + "；".join(errors) + "）")
+
+    directed: list[dict] = []
+    for index in range(len(chunks)):
+        directed.extend(results[index])
+
+    expected = [beat.get("id") for scene in all_scenes for beat in (scene.get("beats") or [])]
+    returned = [item.get("beat_id") for item in directed]
+    if len(returned) != len(set(returned)):
+        raise ValueError(
+            f"分块规划返回了 {len(returned)} 条结果却只有 {len(set(returned))} 个不同节拍，"
+            "说明每个请求都规划了整集而不是各自负责的片段——这会让 AI 开销翻好几倍。"
+            "通常是「分镜规划」Skill 的 user_template 只引用了 ${script_json}；"
+            "请改用 ${chunk_script_json} 承载待规划片段，或把 max_beats_per_call 设为 0。")
+    missing = [bid for bid in expected if bid not in set(returned)]
+    unexpected = [bid for bid in returned if bid not in set(expected)]
+    if missing and len(missing) > len(expected) // 2:
+        raise ValueError(
+            f"分块规划只覆盖了 {len(expected) - len(missing)}/{len(expected)} 个节拍，"
+            "多半是「分镜规划」Skill 的 user_template 忽略了本次要规划的节拍片段。"
+            "请在模板里用 ${chunk_script_json} 承载待规划片段，或把 max_beats_per_call 设为 0。")
+    if missing or unexpected:
+        raise ValueError(
+            f"分镜导演结果与剧本节拍不一致（共 {total_beats} 拍；缺失 {len(missing)}："
+            f"{missing[:5]}；多余 {len(unexpected)}：{unexpected[:5]}）")
+    return {"directed_beats": directed}

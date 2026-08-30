@@ -108,6 +108,24 @@ const anchorStats = computed(() => {
     (shot.anchor_keyframe?.qa?.status || '') === 'passed').length
   return { ready, total: shots.value.length, missing: Math.max(0, shots.value.length - ready) }
 })
+// Shot planning is the one story step whose wait is dominated by a single AI
+// call, so the task row now carries per-chunk counts. Surface them here instead
+// of leaving the user staring at a spinner with no idea whether anything is
+// moving. Indeterminate phases (no counts) still show the message, just no bar.
+const planTask = computed(() => {
+  const task = props.activeTask as StudioTask | null | undefined
+  return task && task.operation === 'shots.plan' &&
+    !['succeeded', 'failed', 'cancelled'].includes(task.status) ? task : null
+})
+const planProgress = computed(() => {
+  const task = planTask.value
+  const current = task?.progress?.current
+  const total = task?.progress?.total
+  if (!task || typeof current !== 'number' || typeof total !== 'number' || total <= 0) {
+    return null
+  }
+  return Math.max(0, Math.min(100, Math.round(current / total * 100)))
+})
 // V3 stores generated shot clips as `generated_video`; older UI code looked
 // for `shot_video`, and the shot ID is persisted in provenance rather than
 // metadata.  Accept both shapes so already-generated clips remain playable.
@@ -1052,6 +1070,21 @@ watch(() => props.project, () => {
         </div>
       </div>
 
+      <!-- Live AI planning status: the wait is one long model call, so show the
+           chunk counter and elapsed time rather than a bare spinner. -->
+      <div v-if="planTask" class="plan-progress panel" role="status" aria-live="polite">
+        <div class="plan-progress-head">
+          <i class="spinner" />
+          <b>{{ planTask.message || 'AI 正在规划分镜' }}</b>
+        </div>
+        <div v-if="planProgress !== null" class="plan-progress-bar">
+          <div class="plan-progress-fill" :style="{width: planProgress + '%'}"
+            role="progressbar" :aria-valuenow="planProgress" aria-valuemin="0" aria-valuemax="100" />
+        </div>
+        <small v-if="planProgress !== null">分镜导演进度 {{ planProgress }}%</small>
+        <small v-else>正在等待 AI 返回，这一步只调用一次模型，可离开页面继续后台处理。</small>
+      </div>
+
       <!-- One-click generate at TOP -->
       <div v-if="shots.length" class="batch-generate-top panel">
         <div class="batch-info">
@@ -1615,6 +1648,12 @@ watch(() => props.project, () => {
 .batch-info b { display: block; margin-bottom: .2rem; }
 .batch-info small { color: rgba(255,255,255,.45); font-size: .78rem; }
 .batch-generate-bottom { display: flex; justify-content: space-between; align-items: center; opacity: .7; }
+.plan-progress { display: flex; flex-direction: column; gap: .5rem; margin-bottom: 1rem; padding: .85rem 1rem; border-color: rgba(255,107,44,.28); background: rgba(255,107,44,.05); }
+.plan-progress-head { display: flex; align-items: center; gap: .55rem; }
+.plan-progress-head b { font-size: .9rem; font-weight: 600; }
+.plan-progress-bar { height: 5px; border-radius: 10px; background: rgba(255,255,255,.08); overflow: hidden; }
+.plan-progress-fill { height: 100%; border-radius: 10px; background: linear-gradient(90deg, #ff6b2c, #ffa06b); transition: width .45s ease; }
+.plan-progress small { color: rgba(255,255,255,.45); font-size: .76rem; }
 .quality-picker { display: flex; align-items: center; gap: .45rem; margin: .65rem 0 .8rem; color: rgba(255,255,255,.55); font-size: .78rem; }
 .quality-picker button { border: 1px solid rgba(255,255,255,.15); border-radius: 7px; padding: .38rem .6rem; background: transparent; color: rgba(255,255,255,.65); cursor: pointer; font-size: .72rem; }
 .quality-picker button.active { border-color: #b9adff; background: rgba(185,173,255,.12); color: #d9d2ff; }

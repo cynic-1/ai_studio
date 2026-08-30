@@ -387,6 +387,39 @@ def _update(task_id: str, *, status: str | None = None, stage: str | None = None
         _event(session, task)
 
 
+def _start_lease_heartbeat(task_id: str,
+                           interval_seconds: float = 20.0) -> threading.Event:
+    """Keep this worker's claim alive for the duration of one long step.
+
+    A single shot-planning LLM call can outlive the 60-second lease, and then
+    ``recover_expired`` re-queues a task that is still executing: a second
+    worker repeats the same expensive request. Touching only the lease columns
+    (no status/message change, no SSE event) keeps the UI quiet while the claim
+    stays exclusive. The thread dies with the process, so a real crash still
+    expires the lease and recovery works as designed.
+    """
+    stop = threading.Event()
+
+    def loop() -> None:
+        while not stop.wait(interval_seconds):
+            try:
+                with session_scope() as session:
+                    task = session.get(StudioTask, task_id)
+                    if not task or task.status in TERMINAL:
+                        return
+                    # Another worker claimed it: stop renewing someone else's.
+                    if task.lease_owner is not None and task.lease_owner != WORKER_ID:
+                        return
+                    task.lease_owner = WORKER_ID
+                    task.lease_expires_at = now() + 60
+            except Exception:
+                return
+
+    threading.Thread(target=loop, daemon=True,
+                     name=f"h3-lease-{task_id[:12]}").start()
+    return stop
+
+
 def _cancel_requested(task_id: str) -> bool:
     """Return True when the worker should stop this task soon.
 
@@ -535,8 +568,16 @@ def _story_analyze(task: StudioTask, project: StudioProject, inputs: dict) -> di
 def _shots_plan(task: StudioTask, project: StudioProject, _inputs: dict) -> dict:
     if not project.legacy_id:
         raise ValueError("请先完成故事解析")
-    _update(task.id, status="running", stage="shot_planning", message="AI 正在按对白时长、动作复杂度和连续性规划镜头")
-    out = dr.plan_shots(project.legacy_id)
+    started = time.time()
+    _update(task.id, status="running", stage="shot_planning",
+            message="AI 正在按对白时长、动作复杂度和连续性规划镜头")
+
+    def report(stage: str, message: str, done=None, total=None) -> None:
+        _update(task.id, stage=stage,
+                message=f"{message}（已用 {int(time.time() - started)} 秒）",
+                current=done, total=total)
+
+    out = dr.plan_shots(project.legacy_id, progress=report)
     return {"shots": out["shots"], "audit": out["audit"]}
 
 
@@ -847,9 +888,57 @@ def _project_reference(project: StudioProject, token: str) -> dict:
             "source": "project_asset", "source_kind": source_kind, "source_id": asset_id}
 
 
+def _asset_image_route() -> dict:
+    """The ``image_client`` route as this task will resolve it.
+
+    Asset generation honours a per-task model choice injected through
+    ``config_overrides.operations.image_client`` (see StoryWorkspace's world
+    panel); ``execute`` has already published the task's config snapshot as
+    runtime overrides, so ``ai_config.get`` returns the merged route.
+    """
+    route = ai_config.get("image_client") or {}
+    mode = route.get("content_mode") or "normal"
+    if mode == "adult":
+        provider_id = route.get("adult_provider_id") or route.get("provider_id")
+        model = route.get("adult_model") or route.get("model")
+    else:
+        provider_id = route.get("provider_id")
+        model = route.get("model")
+    return {"mode": mode, "provider_id": provider_id, "model": model}
+
+
+def _validated_asset_image_provider() -> dict | None:
+    """Resolve the explicitly selected image provider, failing fast.
+
+    Without the task-level snapshot ``image_gen.image_config`` would silently
+    fall back to the legacy .env provider when a chosen provider was deleted,
+    so the user would get images from a model they never picked.
+    """
+    provider_id = _asset_image_route().get("provider_id")
+    if provider_id in (None, ""):
+        return None
+    try:
+        provider_id = int(provider_id)
+    except (TypeError, ValueError):
+        raise ValueError("指定的生图 Provider 无效，请在「角色 · 场景 · 道具」面板重新选择生图模型")
+    provider = legacy_store.active_provider("image", provider_id=provider_id)
+    if not provider:
+        raise ValueError(
+            f"所选生图 Provider（#{provider_id}）不存在、已删除或无权访问，"
+            "请在「角色 · 场景 · 道具」面板重新选择生图模型")
+    if not provider.get("base_url") or not provider.get("api_key"):
+        raise ValueError(
+            f"所选生图 Provider「{provider.get('name') or provider_id}」缺少 Base URL 或 API Key，"
+            "请先到系统配置补全，或改用其他模型")
+    return provider
+
+
 def _resolve_asset_references(project: StudioProject, reference_ids: list[str]) -> list[dict]:
     requested = list(dict.fromkeys(reference_ids or []))
-    provider = legacy_store.active_provider("image") or {}
+    # Resolve through the task's effective route so the limit matches the
+    # provider that will actually receive the images — not just the globally
+    # active one.
+    provider = ig.image_config("image_client") or {}
     extra = provider.get("extra") or {}
     try:
         maximum = max(1, min(16, int(extra.get("max_reference_images", 8))))
@@ -936,6 +1025,10 @@ def execute(task_id: str) -> None:
     runtime_operations = _apply_story_content_mode(
         project, config_snapshot.get("operations", {}), inputs.get("content_mode"))
     config_token = ai_config.set_runtime_overrides(runtime_operations)
+    # A single LLM or video step can outlive the 60s claim lease. Without a
+    # heartbeat the recovery sweep re-queues the task mid-flight and a second
+    # worker pays for the same expensive AI call again.
+    lease_stop = _start_lease_heartbeat(task.id)
     try:
         if not project:
             raise ValueError("项目已不存在")
@@ -1020,6 +1113,9 @@ def execute(task_id: str) -> None:
                        "detail": traceback.format_exc(limit=8), "retryable": True,
                        "suggested_actions": ["检查系统就绪状态", "确认素材仍然可访问", "重试任务"]}, finished=True)
     finally:
+        # Stop renewing only after the terminal update above has landed, so the
+        # row can never be left active-but-unleased mid-transition.
+        lease_stop.set()
         ai_config.reset_runtime_overrides(config_token)
         legacy_store.reset_current_user(token)
 

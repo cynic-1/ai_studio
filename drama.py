@@ -23,6 +23,8 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import contextvars
+import functools
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import ai_config
@@ -60,7 +62,7 @@ CONSISTENCY_SCHEMA_VERSION = 2
 
 def _consistency_config() -> dict:
     try:
-        return ai_config.get("drama_consistency")
+        return _cached_ai_get("drama_consistency")
     except Exception:
         return {}
 
@@ -83,22 +85,6 @@ def _strict_final_consistency() -> bool:
     return bool(_consistency_config().get("strict_final", True))
 
 
-def _stable_hash(value: object) -> str:
-    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
-                                     separators=(",", ":")).encode("utf-8")).hexdigest()
-
-
-def _file_sha256(path: str) -> str | None:
-    try:
-        digest = hashlib.sha256()
-        with open(path, "rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(chunk)
-        return digest.hexdigest()
-    except OSError:
-        return None
-
-
 def _entity_contract(bible: dict, kind: str, entry: dict) -> dict:
     """The only visual facts an asset is allowed to represent."""
     style = (bible.get("style") or {}).get("header", "")
@@ -115,8 +101,37 @@ def _entity_contract(bible: dict, kind: str, entry: dict) -> dict:
             "style": style, "fields": fields}
 
 
+def _stable_hash(value: object) -> str:
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
+                                     separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+# Entity visual contracts are re-derived on every preflight, audit and asset
+# step. The hash only depends on (schema, kind, style header, the two or three
+# descriptive fields), so memoizing on those scalars removes thousands of
+# sha256+json dumps per plan without weakening invalidation: a changed field is
+# a different key.
+_CONTRACT_HASH_CACHE: "dict[tuple, str]" = {}
+_CONTRACT_HASH_CACHE_LIMIT = 4096
+
+
 def _entity_contract_hash(bible: dict, kind: str, entry: dict) -> str:
-    return _stable_hash(_entity_contract(bible, kind, entry))
+    style = (bible.get("style") or {}).get("header", "")
+    if kind == "character":
+        facts = (entry.get("appearance", ""), entry.get("outfit", ""))
+    elif kind == "location":
+        facts = (entry.get("description", ""), entry.get("grade", ""))
+    else:
+        facts = (entry.get("description", ""),)
+    key = (CONSISTENCY_SCHEMA_VERSION, kind, style) + facts
+    cached = _CONTRACT_HASH_CACHE.get(key)
+    if cached is not None:
+        return cached
+    digest = _stable_hash(_entity_contract(bible, kind, entry))
+    if len(_CONTRACT_HASH_CACHE) >= _CONTRACT_HASH_CACHE_LIMIT:
+        _CONTRACT_HASH_CACHE.clear()
+    _CONTRACT_HASH_CACHE[key] = digest
+    return digest
 
 
 def _ensure_bible_contracts(bible: dict) -> bool:
@@ -131,12 +146,14 @@ def _ensure_bible_contracts(bible: dict) -> bool:
     root = {"style": (bible.get("style") or {}).get("header", ""), "entities": []}
     for group, kind in group_specs:
         for entry in bible.get(group, []) or []:
-            contract = _entity_contract(bible, kind, entry)
-            spec_hash = _stable_hash(contract)
+            spec_hash = _entity_contract_hash(bible, kind, entry)
+            contract = None
             root["entities"].append({"kind": kind, "id": entry.get("id"),
                                      "spec_hash": spec_hash})
             consistency = entry.get("_consistency") or {}
             if consistency.get("spec_hash") != spec_hash:
+                if contract is None:
+                    contract = _entity_contract(bible, kind, entry)
                 entry["_consistency"] = {"schema_version": CONSISTENCY_SCHEMA_VERSION,
                                          "spec_hash": spec_hash, "contract": contract}
                 changed = True
@@ -299,11 +316,83 @@ def _anchor_qa_contract(shot: dict, *, continuity_mode: str | None = None,
     return contract
 
 
+# ``ai_config.get`` hits SQLite on every call and the timing helpers below are
+# invoked once per unit segment (thousands of times while packing an episode).
+# A deterministic pipeline pass wraps its work in ``with _config_cache():`` so
+# each operation key resolves at most once. The snapshot is only valid inside
+# the block — durable tasks have already published their immutable config
+# overrides before entering it — so a settings change can never be observed
+# half-applied mid-plan, and nothing outside the block sees cached values.
+_CONFIG_CACHE: contextvars.ContextVar = contextvars.ContextVar(
+    "h3_drama_config_cache", default=None)
+
+
+class _ConfigCacheScope:
+    def __init__(self) -> None:
+        self._values: dict[str, dict] | None = None
+        self._token = None
+
+    def __enter__(self):
+        # A nested pass joins the outer snapshot rather than starting a second
+        # one: plan_shots -> validate_shots must see the exact same config, and
+        # re-resolving in the child would silently double the cache lifetime.
+        outer = _CONFIG_CACHE.get()
+        if outer is not None:
+            self._values = None
+            return self
+        self._values = {}
+        self._token = _CONFIG_CACHE.set(self._values)
+        return self
+
+    def __exit__(self, *_exc):
+        if self._token is not None:
+            _CONFIG_CACHE.reset(self._token)
+            self._token = None
+        return False
+
+
+def _config_cache() -> _ConfigCacheScope:
+    return _ConfigCacheScope()
+
+
+def _with_config_cache(function):
+    """Run one deterministic pipeline pass against a single config snapshot.
+
+    Applied to the whole-episode passes (planning, audit, preflight) so their
+    many per-unit timing lookups collapse to one SQLite read per operation.
+    """
+
+    @functools.wraps(function)
+    def wrapped(*args, **kwargs):
+        with _config_cache():
+            return function(*args, **kwargs)
+
+    return wrapped
+
+
+def _cached_ai_get(operation_key: str) -> dict:
+    cache = _CONFIG_CACHE.get()
+    if cache is None:
+        return ai_config.get(operation_key)
+    if operation_key not in cache:
+        cache[operation_key] = ai_config.get(operation_key)
+    return cache[operation_key]
+
+
 def _drama_config() -> dict:
     try:
-        return ai_config.drama_options()
+        return _cached_ai_get("drama_pipeline")
     except Exception:
         return {}
+
+
+# estimate_speech_seconds runs once per dialogue prefix inside the lossless
+# splitter; pre-compiling its patterns and hoisting the punctuation set out of
+# the loop removes a regex compile-check per token.
+_SPEECH_TOKEN_RE = re.compile(r"[\u3400-\u9fff]|[A-Za-z0-9]+|[^\s]")
+_CJK_RE = re.compile(r"[\u3400-\u9fff]")
+_LATIN_WORD_RE = re.compile(r"[A-Za-z0-9]+")
+_SILENT_PUNCTUATION = "，,、；;：:。.!！?？…—-\"'“”‘’（）()《》<>【】[]"
 
 
 def _edge_padding() -> float:
@@ -554,8 +643,29 @@ def _round_half_up(seconds: float) -> float:
     return math.ceil(float(seconds) * 2.0 - 1e-9) / 2.0
 
 
+def _render_fps() -> float:
+    """The frame rate H3 clips are actually snapped to.
+
+    ``_effective_duration`` rounds to whole frames with this number, matching
+    what the engine does to the rendered clip. It must not fall back to the
+    ``cc.FPS`` constant: whenever ``h3_generation.fps`` is not 24, planned
+    ``effective_duration`` values silently drift from real clip length and the
+    subtitle timeline scales with them. Cached per pipeline pass because this
+    ran for every shot while planning.
+    """
+    try:
+        return float(_cached_ai_get("h3_generation").get("fps") or cc.FPS)
+    except Exception:
+        return float(cc.FPS)
+
+
 def _effective_duration(seconds: float) -> float:
-    return cc.duration_to_frames(seconds) / float(cc.FPS)
+    # Same maths as cc.duration_to_frames, but with the already-cached fps: that
+    # helper re-reads h3_generation from SQLite on every call, which cost one
+    # query per shot while planning.
+    fps = _render_fps()
+    return cc.align_frame_count(
+        round(max(0.3, float(seconds) * fps))) / fps
 
 
 def estimate_speech_seconds(text: str, cps: float | None = None) -> float:
@@ -565,18 +675,18 @@ def estimate_speech_seconds(text: str, cps: float | None = None) -> float:
     contributes pauses separately. The fixed 0.25s covers breath/onset per utterance.
     """
     text = str(text or "")
-    if cps is None:
-        cps = _drama_config().get("default_speech_cps", DEFAULT_SPEECH_CPS)
     cfg = _drama_config()
+    if cps is None:
+        cps = cfg.get("default_speech_cps", DEFAULT_SPEECH_CPS)
     min_cps = cfg.get("min_speech_cps", MIN_SPEECH_CPS)
     max_cps = cfg.get("max_speech_cps", MAX_SPEECH_CPS)
     units = 0.0
-    for token in re.findall(r"[\u3400-\u9fff]|[A-Za-z0-9]+|[^\s]", text):
-        if re.fullmatch(r"[\u3400-\u9fff]", token):
+    for token in _SPEECH_TOKEN_RE.findall(text):
+        if _CJK_RE.fullmatch(token):
             units += 1.0
-        elif re.fullmatch(r"[A-Za-z0-9]+", token):
+        elif _LATIN_WORD_RE.fullmatch(token):
             units += 1.5
-        elif token not in "，,、；;：:。.!！?？…—-\"'“”‘’（）()《》<>【】[]":
+        elif token not in _SILENT_PUNCTUATION:
             units += 0.7
     pauses = sum(text.count(c) for c in "，,、；;：:") * 0.18
     pauses += sum(text.count(c) for c in "。.!！?？") * 0.35
@@ -1110,21 +1220,30 @@ def _pack_units(units: list[dict], cps: float) -> list[dict]:
     max_shot = _max_shot_seconds()
     max_visual = _max_visual_beats()
     max_dialogue = _max_dialogue_segments()
+    padding = _edge_padding()
+    # The old form called _required_seconds(proposed) per unit — O(n²) over the
+    # episode and ~14 SQLite-backed config reads each time. Totals are additive
+    # here because a group only ever closes on a boundary or a new shot_group.
+    running = 0.0
+    dialogue_count = 0
     for unit in units:
         same_group = bool(current and
                           current[0]["scene_id"] == unit["scene_id"] and
                           current[0].get("location_id") == unit.get("location_id") and
                           current[0].get("shot_group") == unit.get("shot_group"))
-        proposed = current + [unit]
-        dialogue_count = sum(1 for u in proposed if u.get("dialogue"))
-        if current and (not same_group or len(proposed) > max_visual or
-                        dialogue_count > max_dialogue or
-                        _required_seconds(proposed, cps) > max_shot):
+        total = _unit_seconds(unit, cps)[2]
+        proposed_running = running + total
+        proposed_dialogues = dialogue_count + (1 if unit.get("dialogue") else 0)
+        if current and (not same_group or len(current) + 1 > max_visual or
+                        proposed_dialogues > max_dialogue or
+                        padding + proposed_running > max_shot):
             groups.append(current)
-            current = [unit]
+            current, running, dialogue_count = [unit], total, \
+                1 if unit.get("dialogue") else 0
         else:
-            current = proposed
-        if _required_seconds(current, cps) > max_shot + 1e-6:
+            current.append(unit)
+            running, dialogue_count = proposed_running, proposed_dialogues
+        if padding + running > max_shot + 1e-6:
             raise ValueError(f"beat {unit.get('beat_id')} cannot fit in a trained-range clip")
     if current:
         groups.append(current)
@@ -2330,7 +2449,25 @@ def _directed_units(bible: dict, script: dict, raw: dict, cps: float) -> list[di
     return units
 
 
-def plan_shots(pid: str, speech_cps: float | None = None) -> list:
+@_with_config_cache
+def plan_shots(pid: str, speech_cps: float | None = None,
+               progress=None) -> dict:
+    """Plan every shot for a project: one AI direction pass plus deterministic
+    packing, prompt building and audit.
+
+    ``progress(stage, message, done, total)`` is called at each phase boundary
+    (and per finished AI chunk) so a durable task can show where the slow AI
+    time is going instead of looking frozen on one message for the whole run.
+    ``done``/``total`` are omitted for phases with no countable sub-steps.
+    """
+    def report(stage: str, message: str, done: int | None = None,
+               total: int | None = None):
+        if progress is not None:
+            try:
+                progress(stage, message, done, total)
+            except Exception:
+                pass
+
     bible, script, meta = _load_bible(pid), _load_script(pid), _load_meta(pid)
     if speech_cps is not None:
         cfg = _drama_config()
@@ -2339,11 +2476,25 @@ def plan_shots(pid: str, speech_cps: float | None = None) -> list:
                               min(float(cfg.get("max_speech_cps", MAX_SPEECH_CPS)),
                                   float(speech_cps)))
         }
+    # The whole pass runs against one config snapshot (see _with_config_cache):
+    # the per-unit timing helpers stop hitting SQLite, and a settings edit
+    # can never be applied to half of an episode.
     cps = _speech_cps(meta)
+    beats = sum(len(s.get("beats") or []) for s in script.get("scenes", []))
+    report("shot_script", f"已加载剧本：{beats} 个剧情节拍，开始 AI 分镜导演")
     normalize_script(script)
     _ensure_speaker_ids(bible, script)
     _complete_cast_positions(bible, script)
-    raw = dllm.generate_shots(bible, script)
+    started = time.perf_counter()
+    raw = dllm.generate_shots(
+        bible, script,
+        progress=lambda done, total: report(
+            "shot_directing",
+            f"AI 导演进行中：已完成 {done}/{total} 个分块"
+            f"（已用 {time.perf_counter() - started:.0f} 秒）",
+            done, total))
+    report("shot_packing",
+           f"AI 导演完成（{time.perf_counter() - started:.0f} 秒），开始排布镜头")
     units = _directed_units(bible, script, raw, cps)
     if not units:
         raise ValueError("script contains no plannable story beats")
@@ -2367,10 +2518,12 @@ def plan_shots(pid: str, speech_cps: float | None = None) -> list:
     _save_shots(pid, shots)
     meta["stage"] = "shots"
     _save_meta(pid, meta)
+    report("shot_audit", f"{len(shots)} 个镜头已生成，正在审计一致性与台词守恒")
     audit = validate_shots(pid)
     return {"shots": shots, "audit": audit}
 
 
+@_with_config_cache
 def validate_shots(pid: str) -> dict:
     """Systematic shot-plan audit: staging facts, seat state machine, reference
     completeness, dialogue conservation, and timing. Returns issues instead of
@@ -2695,6 +2848,7 @@ def _asset_preflight(bible: dict, shots: list[dict], shot_ids: list[str] | None 
     return list(dict.fromkeys(blockers)), list(dict.fromkeys(warnings))
 
 
+@_with_config_cache
 def preflight_shots(pid: str, shot_ids: list[str] | None = None,
                     quality: str = "final") -> dict:
     shots, meta = _load_shots(pid), _load_meta(pid)
